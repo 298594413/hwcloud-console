@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +73,17 @@ func parseStars(s string) []int {
 		out = []int{1, 2}
 	}
 	return out
+}
+
+// signLabel 把签到状态转成中文（check 子命令用）。
+func signLabel(signed bool, err error) string {
+	if err != nil {
+		return "签到状态未知"
+	}
+	if signed {
+		return "今日已签到"
+	}
+	return "今日未签到"
 }
 
 func resolve(path, base string) string {
@@ -186,19 +196,11 @@ func fail(err error) int {
 	return 2
 }
 
-// ensureSession 在任务命令前自愈会话。
-// 两步：1) refresh token 自动续期；2) 续期失败则用账密自动重登兜底。
+// ensureSession 在任务命令前自愈会话：失效时用 refresh token 自动续期。
 // 失败不阻断命令本身——让真正的请求去报错，比在这里猜更有信息量。
 func ensureSession() {
 	if err := task.EnsureSession(); err != nil {
-		fmt.Fprintf(os.Stderr, "[!] 会话自愈(refresh)失败：%v\n", err)
-		// refresh token 也过期时，用账号存的手机号+密码自动重登。
-		// cliAutoLogin 内部已保护：无密码 / 关闭自动保活 / 需短信 都会跳过。
-		if ok, msg := cliAutoLogin(); ok {
-			fmt.Fprintf(os.Stderr, "[*] 账密自动重登成功：%s\n", msg)
-		} else {
-			fmt.Fprintf(os.Stderr, "[!] 账密自动重登未生效：%s\n", msg)
-		}
+		fmt.Fprintf(os.Stderr, "[!] 会话自愈失败：%v\n", err)
 	}
 }
 
@@ -397,84 +399,110 @@ func Main(args []string) int {
 		return 0
 
 	case "check":
+		// 2026-11-23：旧 devdata 的任务接口已下线（404 / 403 not login），
+		// 改报新版成长中心的账号状态 + 任务进度。
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-		stars := fs.String("stars", "1,2", "任务星级，例如 1,2")
+		stars := fs.String("stars", "1,2", "（已废弃，新平台无星级概念）")
+		_ = stars
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
 		ensureSession()
-		session, err := huawei.New("")
+		gs, err := huawei.NewGrowSession()
 		if err != nil {
 			return fail(err)
 		}
-		summary, err := huawei.Summarize(session, parseStars(*stars)...)
+		u, err := gs.UserInfo()
 		if err != nil {
 			return fail(err)
 		}
-		fmt.Println(huawei.FormatSummary(summary))
+		tasks, terr := gs.Tasks()
+		if terr != nil {
+			return fail(terr)
+		}
+		done := 0
+		for _, t := range tasks {
+			if t.Finished() {
+				done++
+			}
+		}
+		signed, serr := gs.SignedToday()
+		fmt.Printf("[+] 登录态有效：%s（%d 积分，%s）\n", u.DomainName, u.TotalPoints, signLabel(signed, serr))
+		fmt.Printf("    任务进度：%d/%d 已完成\n", done, len(tasks))
 		return 0
 
 	case "sign":
+		// 2026-11-23：签到改走新版成长中心 /user/sign-in。
 		ensureSession()
-		session, err := huawei.New("")
+		gs, err := huawei.NewGrowSession()
 		if err != nil {
 			return fail(err)
 		}
-		already, err := session.AutoSign()
+		u, err := gs.UserInfo()
 		if err != nil {
 			return fail(err)
 		}
-		if already {
-			fmt.Println("今日已签到，无需重复签到")
-		} else {
-			fmt.Println("签到成功")
+		// 签到状态以 daily_login 任务为准（/user/info 没有 signed 字段）。
+		if done, serr := gs.SignedToday(); serr == nil && done {
+			fmt.Printf("今日已签到（%d 积分）\n", u.TotalPoints)
+			return 0
 		}
-		return 0
+		r, err := gs.SignIn()
+		if err != nil {
+			return fail(err)
+		}
+		if r.Signed {
+			fmt.Printf("签到成功 +%d（共 %d 积分）\n", r.Points, r.TotalPoints)
+			return 0
+		}
+		return fail(fmt.Errorf("签到未生效：%+v", r))
 
 	case "tasks":
+		// 2026-11-23：任务清单改走新版成长中心。
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-		stars := fs.String("stars", "1,2", "任务星级，例如 1,2")
 		asJSON := fs.Bool("json", false, "输出原始 JSON（含 url / 描述等字段）")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
 		ensureSession()
-		session, err := huawei.New("")
+		gs, err := huawei.NewGrowSession()
 		if err != nil {
 			return fail(err)
 		}
-		missions, err := huawei.TasksByStar(session, parseStars(*stars)...)
+		tasks, err := gs.Tasks()
 		if err != nil {
 			return fail(err)
 		}
 		if *asJSON {
-			printJSON(missions)
+			printJSON(tasks)
 			return 0
 		}
-		degrees := map[int]bool{}
-		for _, m := range missions {
-			degrees[m.Degree] = true
-		}
-		var ordered []int
-		for d := range degrees {
-			ordered = append(ordered, d)
-		}
-		sort.Ints(ordered)
-		for _, d := range ordered {
-			label := huawei.StarLabel[d]
-			if label == "" {
-				label = fmt.Sprintf("%d星", d)
-			}
-			fmt.Printf("%s:\n", label)
-			for _, m := range missions {
-				if m.Degree != d {
+		// 按周期分组输出，周期内保持服务端顺序。
+		order := []string{"DAILY", "WEEKLY", "MONTHLY", "LIMIT"}
+		labels := map[string]string{"DAILY": "每日", "WEEKLY": "每周", "MONTHLY": "每月", "LIMIT": "一次性"}
+		for _, cyc := range order {
+			printed := false
+			for _, t := range tasks {
+				if strings.ToUpper(t.CycleType) != cyc {
 					continue
 				}
+				if !printed {
+					fmt.Printf("%s:\n", labels[cyc])
+					printed = true
+				}
 				mark := "未完成"
-				if m.IsFinish == 1 {
+				if t.Finished() {
 					mark = "已完成"
 				}
-				fmt.Printf("  [%s] %s (+%d)\n", mark, m.Title, m.Bonus)
+				extra := ""
+				if t.TaskLimit != nil && *t.TaskLimit > 0 {
+					n := 0
+					if t.CompletedTimes != nil {
+						n = *t.CompletedTimes
+					}
+					extra = fmt.Sprintf(" %d/%d", n, *t.TaskLimit)
+				}
+				fmt.Printf("  [%s] %s (+%d)%s\n", mark, t.Title, t.Points, extra)
 			}
 		}
 		return 0
@@ -920,6 +948,55 @@ func Main(args []string) int {
 			return fail(err)
 		}
 		printJSON(result)
+		return 0
+
+	case "ai-native":
+		// AI 云原生实践中心（aidevbp）相关操作。
+		//   hwcloud ai-native status  只读查两个任务完成状态
+		//   hwcloud ai-native bind    用已保存的 GitCode 会话做 OAuth 绑定
+		//   hwcloud ai-native daily   做每日实践案例
+		//   hwcloud ai-native weekly  提 PracticeHub Issue（需先绑定）
+		//
+		// 执行期间 stdout 全部转 stderr：底层会打 [*] 进度行
+		// （如「[*] Issue 页面: ...」），混进 stdout 会让调用方的
+		// json.load 直接失败 —— 和 daily/weekly 的处理一致。
+		sub := ""
+		if len(rest) > 0 {
+			sub = rest[0]
+		}
+		dir := config.StateDir()
+		var res map[string]any
+		var rerr error
+		runWithStdoutToStderr(func() map[string]any {
+			sess, serr := huawei.NewForAccount(dir)
+			if serr != nil {
+				rerr = fmt.Errorf("建会话失败: %w", serr)
+				return nil
+			}
+			switch sub {
+			case "status":
+				res, rerr = task.AINativeStatus(sess)
+			case "bind":
+				res, rerr = task.BindGitCodeOAuth(sess, dir, false)
+			case "daily":
+				res, rerr = task.RunAINativeDailyCase(sess)
+			case "weekly":
+				title, body := task.DefaultAINativeIssue()
+				res, rerr = task.RunAINativeWeeklyIssue(sess, title, body)
+			default:
+				rerr = fmt.Errorf("用法: hwcloud ai-native <status|bind|daily|weekly>")
+			}
+			return nil
+		})
+		if rerr != nil {
+			return fail(rerr)
+		}
+		printJSON(res)
+		if sub == "bind" {
+			if ok, _ := res["ok"].(bool); !ok {
+				return 1
+			}
+		}
 		return 0
 
 	case "star":
