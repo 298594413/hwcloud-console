@@ -367,8 +367,11 @@ func refreshByToken() error {
 	ua := config.UserAgent()
 	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
 
-	// 第 1 步：访问 grow 页，逼 SSO 重新签发 ECO_CN_ID
-	req, err := http.NewRequest("GET", config.GrowURL, nil)
+	// 第 1 步：打 auth 域的 SSO 入口。
+	// refresh token（HW_refts_*）的 domain 是 auth.huaweicloud.com，
+	// 只有请求这个域才带得上它；打 developer 域永远是匿名访问。
+	// client.Do 默认跟随 302：auth → grow.developer，并种下 koocdp_sid。
+	req, err := http.NewRequest("GET", huawei.GrowLoginURL, nil)
 	if err != nil {
 		return err
 	}
@@ -381,22 +384,23 @@ func refreshByToken() error {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
-	// 第 2 步：确认 devdata 的接口恢复
-	req2, err := http.NewRequest("GET", config.DevData+"/api/get-ainfo", nil)
+	// 第 2 步：用新后端验证（旧 devdata 的 get-ainfo 已下线）。
+	req2, err := http.NewRequest("GET", huawei.GrowAPIBase+"/user/info", nil)
 	if err != nil {
 		return err
 	}
 	req2.Header.Set("User-Agent", ua)
 	req2.Header.Set("Accept", "application/json, text/plain, */*")
-	req2.Header.Set("Referer", config.GrowURL)
+	req2.Header.Set("Origin", huawei.GrowBase)
+	req2.Header.Set("Referer", huawei.GrowBase+"/")
 	resp2, err := client.Do(req2)
 	if err != nil {
 		return err
 	}
-	io.Copy(io.Discard, resp2.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 	resp2.Body.Close()
-	if resp2.StatusCode != 200 || resp2.Header.Get("csrf") == "" {
-		return fmt.Errorf("SSO 未能重建会话（get-ainfo status=%d）", resp2.StatusCode)
+	if resp2.StatusCode != 200 {
+		return fmt.Errorf("SSO 未能重建会话（user/info status=%d: %.120s）", resp2.StatusCode, body)
 	}
 
 	// 第 3 步：把 jar 里最新的 cookie 写回文件
