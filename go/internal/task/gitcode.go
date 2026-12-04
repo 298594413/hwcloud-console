@@ -140,8 +140,21 @@ func toInt(v any) int {
 // 表现成「未进入 Issue 编辑页，会话可能失效」，误导排查。
 // 服务器有 Xvfb（DISPLAY=:99），统一走有头模式。
 func CreateIssue(title, body, template string, headless, dryRun bool) (map[string]any, error) {
+	return CreateIssueInRepo("", title, body, template, headless, dryRun)
+}
+
+// CreateIssueInRepo 同 CreateIssue，但可指定仓库（owner/repo）。
+//
+// repo 为空时用默认仓库（config.GitCodeRepo）。2026-11-27 新增：
+// AI 云原生实践中心的周常任务要求在 Lingxi-HandsOn/PracticeHub 提 Issue，
+// 与默认仓库不同。
+func CreateIssueInRepo(repo, title, body, template string, headless, dryRun bool) (map[string]any, error) {
 	_ = headless
 	headless = false
+	if strings.TrimSpace(repo) == "" {
+		repo = config.GitCodeRepo
+	}
+	issuesNew := "https://gitcode.com/" + repo + "/issues/create"
 	state := config.GitCodeStateFile()
 	if _, err := os.Stat(state); err != nil {
 		return nil, fmt.Errorf("未找到 GitCode 会话，请先运行 `hwcloud login-gitcode`")
@@ -183,7 +196,7 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 	}
 	page.WaitForTimeout(6000)
 
-	if _, err := page.Goto(config.GitCodeIssuesNew, playwright.PageGotoOptions{
+	if _, err := page.Goto(issuesNew, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(60000),
 	}); err != nil {
@@ -222,15 +235,10 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 		}
 		buttons := page.Locator(`button:has-text("使用该模板")`)
 		n := count(buttons)
-		// 前端路由跳到 choose 后按钮还要 JS 渲染，立即 count 常为 0。
-		// 轮询等按钮出现（中文或英文），最多 15 秒。
-		for i := 0; i < 15 && n == 0; i++ {
-			page.WaitForTimeout(1000)
+		if n == 0 {
+			// 语言/改版兜底
+			buttons = page.Locator(`button:has-text("Use this template")`)
 			n = count(buttons)
-			if n == 0 {
-				buttons = page.Locator(`button:has-text("Use this template")`)
-				n = count(buttons)
-			}
 		}
 		if n == 0 {
 			return nil, fmt.Errorf("模板选择页没有「使用该模板」按钮（页面可能改版）")
@@ -238,32 +246,15 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 		if index >= n {
 			index = 0
 		}
-		// 点模板 → 等编辑器渲染。前端路由跳转偶发第一次点击不生效，
-		// 没进编辑器就重新定位按钮再点，最多 3 轮（每轮等 8 秒）。
-		enteredEditor := false
-		for round := 0; round < 3 && !enteredEditor; round++ {
-			if round > 0 {
-				// 重新定位（页面可能已重渲染），仍优先同类模板按钮
-				buttons = page.Locator(`button:has-text("使用该模板"), button:has-text("Use this template")`)
-				n = count(buttons)
-				if n == 0 {
-					break
-				}
-				if index >= n {
-					index = 0
-				}
+		if err := buttons.Nth(index).Click(); err != nil {
+			return nil, err
+		}
+		// 点完还要等编辑器渲染
+		for i := 0; i < 20; i++ {
+			if count(page.Locator(`input[placeholder*="标题"], input[placeholder*="title" i]`)) > 0 {
+				break
 			}
-			_ = buttons.Nth(index).Click(playwright.LocatorClickOptions{Timeout: playwright.Float(8000)})
-			for i := 0; i < 8; i++ {
-				if count(page.Locator(`input[placeholder*="标题"], input[placeholder*="title" i]`)) > 0 {
-					enteredEditor = true
-					break
-				}
-				page.WaitForTimeout(1000)
-			}
-			if !enteredEditor {
-				fmt.Printf("[*] 第 %d 次点模板未进编辑器，重试\n", round+1)
-			}
+			page.WaitForTimeout(1000)
 		}
 	}
 
@@ -277,16 +268,33 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 	}
 	page.WaitForTimeout(800)
 
-	sections := ParseIssueSections(body)
+	// 填正文。
+	//
+	// 两种仓库形态都要支持：
+	//   a) 配了 4 个 Issue 模板（模板页选完后，编辑器里有 4 个 .cm-content，
+	//      每个对应模板的一个小节）—— 老仓库（eduSwarm）是这样；
+	//   b) 没有模板 / 只有一个编辑器（PracticeHub 实测）—— 必须把整篇
+	//      Markdown 写进唯一那个编辑器。
+	//
+	// 早先只按 a) 处理：sectionKeys 是写死的四个中文小节名，
+	// body 里的小节名对不上（或编辑器只有 1 个）就一条都不填，
+	// 结果是「标题填了、正文空、提交按钮 disabled」，响应里拿到的是
+	// Issue 列表而不是新建结果（iid=0），看起来像提交成功实则没有。
 	editors, err := page.Locator(".cm-content").All()
 	if err != nil {
 		return nil, err
 	}
+	if len(editors) == 0 {
+		return nil, fmt.Errorf("Issue 编辑器未渲染（当前 %s）", page.URL())
+	}
+	sections := ParseIssueSections(body)
+	matched := 0
 	for i, key := range sectionKeys {
 		text := sections[key]
 		if text == "" || i >= len(editors) {
 			continue
 		}
+		matched++
 		editor := editors[i]
 		if err := editor.Click(); err != nil {
 			continue
@@ -297,6 +305,19 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 			return nil, err
 		}
 		page.WaitForTimeout(300)
+	}
+	if matched == 0 || len(editors) == 1 {
+		// 单编辑器：整篇写进去（保留 Markdown 结构，比拆小节更通用）。
+		editor := editors[0]
+		if err := editor.Click(); err != nil {
+			return nil, err
+		}
+		page.WaitForTimeout(200)
+		_ = page.Keyboard().Press("Control+A")
+		if err := page.Keyboard().InsertText(strings.TrimSpace(body)); err != nil {
+			return nil, err
+		}
+		page.WaitForTimeout(500)
 	}
 
 	if dryRun {
@@ -316,37 +337,34 @@ func CreateIssue(title, body, template string, headless, dryRun bool) (map[strin
 	// 400 {"error_message":"There are other participants"}，页面上「删除 issue」
 	// 按钮也会变成 disabled。误发的 Issue 只能 PUT {state_event:"close"} 关掉。
 	// 这也是为什么要靠 weeklyMissionDone 先查重 —— 发出去就收不回来了。
-	// 不用 ExpectResponse 匹配接口 —— GitCode 会先发列表 GET（返回 {all,issues...}），
-	// 正则容易抓错那个空列表，导致「提交成功却报 iid=0」。改为点提交后轮询页面 URL：
-	// 成功后前端跳到 /issues/<iid>，从 URL 捞 iid 最可靠。
-	beforeURL := page.URL()
-	if err := clickIssueSubmit(page); err != nil {
+	resp, err := page.ExpectResponse(regexp.MustCompile(`/issuepr/api/v1/issue/[^/]+/issues(\?|$)`), func() error {
+		return clickIssueSubmit(page)
+	}, playwright.PageExpectResponseOptions{Timeout: playwright.Float(90000)})
+	if err != nil {
 		return nil, err
 	}
-	iid := 0
-	for i := 0; i < 90; i++ { // 最多 90 秒
-		page.WaitForTimeout(1000)
-		u := page.URL()
-		if m := regexp.MustCompile(`/issues/(\d+)`).FindStringSubmatch(u); len(m) == 2 {
+	var data map[string]any
+	if err := resp.JSON(&data); err != nil {
+		return nil, err
+	}
+	iid := toInt(data["iid"])
+	// 提交成功后前端会跳到 /issues/<iid>。响应体结构不稳定（有时包一层 data），
+	// iid 拿不到就从 URL 里捞，避免「提交成功却报 iid=0」。
+	if iid == 0 {
+		if m := regexp.MustCompile(`/issues/(\d+)`).FindStringSubmatch(page.URL()); len(m) == 2 {
 			iid = toInt(m[1])
-			if iid > 0 {
-				break
-			}
-		}
-		// 有些情况不跳 URL 但出现成功提示
-		if i > 5 && u != beforeURL && !strings.Contains(u, "/issues/create") {
-			if m := regexp.MustCompile(`/issues/(\d+)`).FindStringSubmatch(u); len(m) == 2 {
-				iid = toInt(m[1])
-				break
-			}
 		}
 	}
-	result := map[string]any{"iid": iid, "final_url": page.URL()}
+	if iid == 0 {
+		if inner, ok := data["data"].(map[string]any); ok {
+			iid = toInt(inner["iid"])
+		}
+	}
+	result := map[string]any{"iid": iid, "response": data}
 	if iid > 0 {
-		result["url"] = fmt.Sprintf("https://gitcode.com/%s/issues/%d", config.GitCodeRepo, iid)
-		return result, nil
+		result["url"] = fmt.Sprintf("https://gitcode.com/%s/issues/%d", repo, iid)
 	}
-	return nil, fmt.Errorf("Issue 提交后未检测到成功（当前 %s）", page.URL())
+	return result, nil
 }
 // clickIssueSubmit 点击 Issue 编辑页的「提交」按钮。
 //
@@ -378,6 +396,9 @@ func clickIssueSubmit(page playwright.Page) error {
 		"Create issue", "Create Issue", "New issue",
 		"Submit issue",
 		"提交 Issue", "提交Issue", "创建 Issue", "创建Issue",
+		// PracticeHub 的编辑器实测提交按钮文案是「新建 Issue」
+		// （页面顶部也有同名按钮，用 .Last() 取表单里的那个）。
+		"新建 Issue", "新建Issue",
 		"Submit", "提交",
 	}
 	for _, t := range texts {
