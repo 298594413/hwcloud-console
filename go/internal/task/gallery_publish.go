@@ -8,14 +8,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/playwright-community/playwright-go"
 
 	"hwcloud/internal/config"
+	"hwcloud/internal/huawei"
 )
 
 // 作品展览馆发布任务（每月一次，+200 积分）。
@@ -110,10 +109,7 @@ func RunGalleryPublish(opts GalleryOptions) (*GalleryResult, error) {
 			"【必须】在 /root/workspace 下新建项目目录，写 index.html（内联 CSS/JS），" +
 			"再写一个 README.md，然后 git init 并提交一次。" +
 			"不要用 npm、不要搭构建链、不要写多个源文件。" +
-			"写完后不要停、不要等我确认，立刻接着执行下面两件事：\n" +
-			"1) 运行: npx skills add https://gitcode.com/Lingxi-HandsOn/gallery.git --skill huawei-cloud-publish-work-to-gallery -y 2>&1\n" +
-			"2) 装好后立刻按 skill 说明把刚做好的项目发布至开发者作品展览馆，投递当前进行中的活动。" +
-			"遇到需要登录 GitCode 就输出登录链接后停下来等我授权，不要再写代码、不要重新生成项目。"
+			"写完后用 python3 -m http.server 8000 启动并把访问地址告诉我。"
 	}
 	if opts.ActivityIndex <= 0 {
 		opts.ActivityIndex = 1
@@ -171,14 +167,45 @@ func RunGalleryPublish(opts GalleryOptions) (*GalleryResult, error) {
 	if err := ensureChatReady(page, shell, deadline); err != nil {
 		return nil, fmt.Errorf("等待输入框失败: %v", err)
 	}
-	// 创作 + 装 skill + 发布 合并为一条消息一次发出。
-	// 分开发会让 AI 停下来等确认、排队、跑偏，逐条等待也极慢。
-	// 一条发完后只需等最终的 GitCode 登录链接（步骤3）。
-	logStep("1/4 发送创作+发布合并口令（一条）")
+	logStep("1/4 发送创作口令")
 	if err := sendToAIShell(page, shell, opts.Prompt); err != nil {
-		return nil, fmt.Errorf("发送合并口令失败: %v", err)
+		return nil, fmt.Errorf("发送创作口令失败: %v", err)
 	}
-	logStep("1/4 已发送：AI 将创作→装skill→发布一趟完成")
+	if err := waitForSignal(page, shell, []string{
+		"预览地址", "预览链接", "服务已启动", "启动成功",
+		"localhost:", "127.0.0.1:", "访问地址", "运行在",
+	}, deadline); err != nil {
+		return nil, fmt.Errorf("等待作品生成失败: %v", err)
+	}
+	logStep("1/4 完成：作品已生成并启动")
+
+	// ---------- 步骤 2：装 skill + 发发布指令（必须同一条消息）----------
+	//
+	// 这两句必须合并在一条消息里发。分成两条会进排队队列
+	// （用户实测截图看到「2 条排队消息」），而且 AI 收到纯命令时
+	// 不一定知道要接着做什么。
+	// 正确形态：
+	//   npx skills add ... -y 2>&1;
+	//   请将当前项目发布至开发者作品展览馆。
+	logStep("2/4 装 skill 并发发布指令")
+	// 合并成一条消息发送（用户明确要求这两句必须在同一句里）。
+	//
+	// 但只写两句话 AI 会跑偏：实测它装完 skill 又回头去写新作品，
+	// 完全没进入发布流程。所以后面追加一段硬约束，明确告诉它
+	// 装完就地执行发布、不要再写代码。
+	installCmd := "npx skills add https://gitcode.com/Lingxi-HandsOn/gallery.git " +
+		"--skill huawei-cloud-publish-work-to-gallery -y 2>&1;\n" +
+		"请将当前项目发布至开发者作品展览馆。\n" +
+		"（注意：作品已经做好了，不要再写代码、不要重新生成项目。" +
+		"装完这个 skill 后，立刻按它的说明执行发布流程，" +
+		"遇到需要登录 GitCode 就输出登录链接后停下来等我授权。）"
+	if err := waitForInputIdle(page, shell, deadline); err != nil {
+		return nil, fmt.Errorf("等待输入框就绪失败: %v", err)
+	}
+	if err := sendToAIShell(page, shell, installCmd); err != nil {
+		return nil, fmt.Errorf("发送 skill+发布指令失败: %v", err)
+	}
+	logStep("2/4 已发送（命令 + 发布指令合并为一条）")
 
 	// ---------- 步骤 3：等 AI 发起 GitCode OAuth，本机完成授权 ----------
 	//
@@ -193,11 +220,6 @@ func RunGalleryPublish(opts GalleryOptions) (*GalleryResult, error) {
 	loginURL, err := waitForOAuthURL(page, shell, deadline)
 	if err != nil {
 		return nil, fmt.Errorf("等待 GitCode 登录链接失败: %v", err)
-	}
-	if loginURL == "__PUBLISHED__" {
-		// AI 跳过授权直接发布成功，跳到结果解析。
-		logStep("3/4 已直接发布，跳过授权/选活动")
-		goto published
 	}
 	logStep("3/4 拿到登录链接: %s", loginURL)
 
@@ -241,7 +263,6 @@ func RunGalleryPublish(opts GalleryOptions) (*GalleryResult, error) {
 	}
 	logStep("4/4 完成：作品已发布")
 
-published:
 	res := parseGalleryResult(frameTextOf(shell))
 	if res.WorkID == "" {
 		return nil, fmt.Errorf("发布流程结束但未解析到 workId")
@@ -260,27 +281,16 @@ published:
 
 // closeGalleryBrowser 关掉指定端口的浏览器，释放内存。
 func closeGalleryBrowser(port string) {
-	if runtime.GOOS == "windows" {
-		// Windows: find PIDs listening on the CDP port and kill them.
-		ps := fmt.Sprintf(`Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }`, port)
-		_, _ = runLocal("powershell", "-NoProfile", "-Command", ps)
-	} else {
-		out, _ := runLocal("bash", "-lc",
-			`pkill -f "remote-debugging-port=`+port+`" 2>/dev/null; sleep 1; echo done`)
-		_ = out
-	}
+	out, _ := runLocal("bash", "-lc",
+		`pkill -f "remote-debugging-port=`+port+`" 2>/dev/null; sleep 1; echo done`)
+	_ = out
 	logStep("  已关闭浏览器（端口 %s）", port)
 }
 
 // ensureGalleryBrowser 确保常驻 Chromium 在跑。
-func cdpReady(port string) bool {
-	out, _ := runLocal("curl", "-s", "-o", os.DevNull, "-w", "%{http_code}",
-		"--max-time", "3", "http://127.0.0.1:"+port+"/json/version")
-	return strings.TrimSpace(out) == "200"
-}
-
 func ensureGalleryBrowser(profile, port string) error {
-	if cdpReady(port) {
+	if out, _ := runLocal("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+		"--max-time", "3", "http://127.0.0.1:"+port+"/json/version"); strings.TrimSpace(out) == "200" {
 		return nil
 	}
 	chrome := findGalleryChrome()
@@ -288,36 +298,23 @@ func ensureGalleryBrowser(profile, port string) error {
 		return fmt.Errorf("找不到 Chromium 可执行文件")
 	}
 	_ = os.MkdirAll(profile, 0o755)
+	_ = os.MkdirAll("/opt/hwcloud-demo/_probe", 0o755)
 
-	args := []string{
-		"--remote-debugging-port=" + port,
-		"--remote-allow-origins=*",
-		"--no-first-run", "--no-default-browser-check", "--no-sandbox",
-		"--disable-dev-shm-usage", "--user-data-dir=" + profile,
-		"--window-size=1600,1000", "about:blank",
-	}
-	if runtime.GOOS == "windows" {
-		c := exec.Command(chrome, args...)
-		c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008 | 0x00000200} // DETACHED_PROCESS|CREATE_NO_WINDOW
-		if err := c.Start(); err != nil {
-			return fmt.Errorf("启动浏览器失败: %v", err)
-		}
-	} else {
-		_ = os.MkdirAll("/opt/hwcloud-demo/_probe", 0o755)
-		cmd := fmt.Sprintf(
-			`setsid nohup %q --remote-debugging-port=%s --remote-allow-origins='*' `+
-				`--no-first-run --no-default-browser-check --no-sandbox --disable-dev-shm-usage `+
-				`--user-data-dir=%s --window-size=1600,1000 about:blank `+
-				`> /opt/hwcloud-demo/_probe/chrome.log 2>&1 < /dev/null &`,
-			chrome, port, profile)
-		if _, err := runLocal("bash", "-lc", "export DISPLAY=:99; "+cmd); err != nil {
-			return fmt.Errorf("启动浏览器失败: %v", err)
-		}
+	// setsid + nohup：脱离当前进程组，AI 任务不会随调用方退出而被杀
+	cmd := fmt.Sprintf(
+		`setsid nohup %q --remote-debugging-port=%s --remote-allow-origins='*' `+
+			`--no-first-run --no-default-browser-check --no-sandbox --disable-dev-shm-usage `+
+			`--user-data-dir=%s --window-size=1600,1000 about:blank `+
+			`> /opt/hwcloud-demo/_probe/chrome.log 2>&1 < /dev/null &`,
+		chrome, port, profile)
+	if _, err := runLocal("bash", "-lc", "export DISPLAY=:99; "+cmd); err != nil {
+		return fmt.Errorf("启动浏览器失败: %v", err)
 	}
 
 	for i := 0; i < 25; i++ {
 		time.Sleep(time.Second)
-		if cdpReady(port) {
+		if out, _ := runLocal("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+			"--max-time", "2", "http://127.0.0.1:"+port+"/json/version"); strings.TrimSpace(out) == "200" {
 			return nil
 		}
 	}
@@ -325,28 +322,13 @@ func ensureGalleryBrowser(profile, port string) error {
 }
 
 func findGalleryChrome() string {
-	cands := []string{
+	for _, p := range []string{
 		"/opt/hwcloud-demo/browsers/chromium-1228/chrome-linux64/chrome",
 		"/opt/hwcloud-demo/browsers/chromium-1228/chrome-linux/chrome",
-		"/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome",
-	}
-	if runtime.GOOS == "windows" {
-		if base := os.Getenv("PLAYWRIGHT_BROWSERS_PATH"); base != "" {
-			for _, rev := range []string{"chromium-1228", "chromium-1243"} {
-				cands = append([]string{
-					filepath.Join(base, rev, "chrome-win64", "chrome.exe"),
-					filepath.Join(base, rev, "chrome-win", "chrome.exe"),
-				}, cands...)
-			}
-		}
-		if la := os.Getenv("LOCALAPPDATA"); la != "" {
-			cands = append([]string{
-				filepath.Join(la, "Google", "Chrome", "Application", "chrome.exe"),
-				filepath.Join(la, "Microsoft", "Edge", "Application", "msedge.exe"),
-			}, cands...)
-		}
-	}
-	for _, p := range cands {
+		"/usr/bin/google-chrome",
+		"/usr/bin/google-chrome-stable",
+		"/opt/google/chrome/chrome",
+	} {
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}
@@ -683,61 +665,88 @@ func findDevstationPage(ctx playwright.BrowserContext) playwright.Page {
 //	→ 展览馆 submit-guide → 点「立即生成作品」→ AI DevSpace
 //
 // 每一步都校验落点，任一步失败就返回错误，由调用方决定是否回退。
+//
+// 2026-11-24 改到新版成长中心（grow.developer.huaweicloud.com）：
+// 旧站 developer.huaweicloud.com/grow 的任务中心已显示
+// 「当前平台任务已下线，请前往新平台参与」，卡片根本不存在，
+// 四个账号全部报「未找到入口（页面 1912 字）」。新站实测有该卡片
+// 和可点的「去完成」按钮（GrowNewPageProbe 实证）。
 func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Page) error {
-	logStep("  从成长中心进入（真实跳转链路）")
+	logStep("  从新版成长中心进入（真实跳转链路）")
 
-	if _, err := page.Goto("https://grow.developer.huaweicloud.com/",
+	if _, err := page.Goto(huawei.GrowBase+"/",
 		playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 			Timeout:   playwright.Float(90000),
 		}); err != nil {
-		return fmt.Errorf("打开成长中心失败: %v", err)
+		return fmt.Errorf("打开新版成长中心失败: %v", err)
 	}
-	page.WaitForTimeout(10000)
+
+	// SPA 渲染慢：轮询等任务卡片出现（最多 ~40 秒），出现即继续。
+	rendered := false
+	for i := 0; i < 7; i++ {
+		page.WaitForTimeout(6000)
+		body, _ := page.Locator("body").InnerText()
+		if strings.Contains(body, "发布作品") {
+			rendered = true
+			break
+		}
+	}
+	if !rendered {
+		body, _ := page.Locator("body").InnerText()
+		return fmt.Errorf("新版成长中心 40 秒内未渲染出任务卡片（页面 %d 字，URL=%s）", len(body), clip(page.URL(), 90))
+	}
 
 	// 1) 找到展览馆任务卡片，点它的「去完成」
+	//
+	// 2026-11-26 修正：不能只在「含标题的最小元素」里找按钮。
+	// 新站卡片结构是 task-card > card-body（标题+积分）+ footer（去完成），
+	// 最小匹配元素是 card-body —— 里面根本没有按钮，
+	// 四个账号全部报「未找到入口（页面 3605 字）」（GalleryClickProbe 实证）。
+	// 现在改成：先找含标题的最小元素，点不到按钮就**向上遍历父级**，
+	// 在第一个同时含标题和「去完成」的祖先里点。
 	clicked := false
 	for round := 0; round < 3 && !clicked; round++ {
 		res, _ := page.Evaluate(`() => {
+			// 在所有元素里找「包含任务标题」的最小可见元素
 			let best = null, bestArea = 1e18;
 			for (const e of document.querySelectorAll('*')) {
 				const t = e.innerText || '';
 				if (t.indexOf('在开发者作品展览馆中发布作品') < 0) continue;
 				const r = e.getBoundingClientRect();
-				if (r.width < 150 || r.width > 1400 || r.height < 40) continue;
+				if (r.width < 150 || r.width > 1200 || r.height < 40) continue;
 				const area = r.width * r.height;
 				if (area < bestArea) { bestArea = area; best = e; }
 			}
-			if (!best) return {ok:false, reason:'card-not-found', bodyLen:(document.body.innerText||'').length};
-			const want = ['去完成','立即前往','前往','去参与','立即参与','参与','开始','立即'];
-			const candidates = [best, best.parentElement, best.parentElement && best.parentElement.parentElement].filter(Boolean);
-			const seen = [];
-			for (const root of candidates) {
-				for (const b of root.querySelectorAll('button,a,div,span')) {
-					const txt = (b.innerText||'').trim();
-					if (!txt || txt.length > 12) continue;
+			if (!best) return {ok:false, reason:'card-not-found'};
+			// 在 best 及其祖先链上找「去完成」按钮（祖先必须仍然含标题，
+			// 防止扩到整个页面把别的任务的按钮点掉）
+			let scope = best;
+			for (let hop = 0; hop < 6 && scope; hop++) {
+				for (const b of scope.querySelectorAll('button,a,div,span')) {
+					if ((b.innerText||'').trim() !== '去完成') continue;
 					const r = b.getBoundingClientRect();
 					if (r.width < 20 || r.height < 12) continue;
-					if (!want.some(w => txt.indexOf(w) >= 0)) { seen.push(txt); continue; }
 					b.scrollIntoView({block:'center'});
 					b.click();
-					return {ok:true, x:Math.round(r.x), y:Math.round(r.y), clicked:txt};
+					return {ok:true, x:Math.round(r.x), y:Math.round(r.y), hop: hop};
 				}
+				scope = scope.parentElement;
 			}
-			return {ok:false, reason:'button-not-found', cardText:(best.innerText||'').slice(0,200), buttons:seen.slice(0,20)};
+			return {ok:false, reason:'button-not-found', bestTag: best.tagName, bestCls: (best.className||'').toString().slice(0,50)};
 		}`)
 		if m, ok := res.(map[string]any); ok {
 			if asBool(m["ok"]) {
 				clicked = true
-				logStep("  已点任务「去完成」")
+				logStep("  已点任务「去完成」（父级跳数 %v）", m["hop"])
 				break
 			}
-			logStep("  未找到入口: %v (card=%v buttons=%v)", m["reason"], m["cardText"], m["buttons"])
+			logStep("  未找到入口: %v（卡片 %v.%v）", m["reason"], m["bestTag"], m["bestCls"])
 		}
 		page.WaitForTimeout(4000)
 	}
 	if !clicked {
-		// 区分两种原因：会话失效 vs 本月已完成
+		// 区分几种原因：会话失效 vs 本月已完成 vs 卡片改版
 		//
 		// 会话失效时成长中心是空页面（跳登录或被拦），任务卡片自然找不到。
 		// 这种情况必须明确报错让上层重新登录，而不是静默回退去直接开
@@ -748,10 +757,12 @@ func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Pag
 			len(strings.TrimSpace(body)) < 200 {
 			return fmt.Errorf("华为云会话已失效（成长中心页面为空/跳登录），需要重新登录")
 		}
-		if strings.Contains(body, "已完成") && !strings.Contains(body, "去完成") {
-			return fmt.Errorf("本月「发布作品」任务已完成，无需重复执行")
+		// 本月已完成：卡片上的按钮不再是「去完成」。
+		// 判据以成长中心 API 为准更可靠，这里只兜页面信号。
+		if strings.Contains(body, "发布作品") && !strings.Contains(body, "去完成") {
+			return fmt.Errorf("本月「发布作品」任务已完成（卡片无「去完成」按钮），无需重复执行")
 		}
-		return fmt.Errorf("成长中心未找到「在开发者作品展览馆中发布作品」的入口（页面 %d 字）", len(body))
+		return fmt.Errorf("新版成长中心未找到「在开发者作品展览馆中发布作品」的入口（页面 %d 字，URL=%s）", len(body), clip(u, 90))
 	}
 	page.WaitForTimeout(10000)
 
@@ -853,6 +864,382 @@ func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Pag
 		}
 	}
 	return fmt.Errorf("点击后未出现 devstation 页面")
+}
+
+// GrowPageProbe 只读诊断：打开成长中心页面，dump 任务卡片情况。
+//
+// 用途：navigateFromGrowthCenter 报「未找到入口」时，光看页面字数
+// 定位不了是改版了、卡片文案变了、还是整页没渲染。这个探针不点任何
+// 按钮，把正文、含「发布作品」的元素文本、所有「去完成」按钮数量
+// 原样带回来，一眼看清页面长什么样。
+func GrowPageProbe() (map[string]any, error) {
+	out := map[string]any{"account": config.AccountID()}
+
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, fmt.Errorf("启动 playwright 失败: %v", err)
+	}
+	defer pw.Stop()
+
+	acct := config.AccountID()
+	profile, port := galleryProfileFor(acct)
+	defer closeGalleryBrowser(port)
+	if err := ensureGalleryBrowser(profile, port); err != nil {
+		return out, err
+	}
+	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
+	if err != nil {
+		return out, fmt.Errorf("CDP 连接失败: %v", err)
+	}
+	defer br.Close()
+
+	ctx := br.Contexts()[0]
+	pages := ctx.Pages()
+	for i := len(pages) - 1; i >= 1; i-- {
+		_ = pages[i].Close()
+	}
+	page := pages[0]
+	if _, err := page.Goto("https://developer.huaweicloud.com/grow",
+		playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(90000),
+		}); err != nil {
+		return out, fmt.Errorf("打开成长中心失败: %v", err)
+	}
+	page.WaitForTimeout(12000)
+
+	out["url"] = page.URL()
+	body, _ := page.Locator("body").InnerText()
+	out["body_len"] = len(body)
+	// 页面标题可能整段太长，截前 1500 字
+	r := []rune(body)
+	if len(r) > 1500 {
+		r = r[:1500]
+	}
+	out["body"] = string(r)
+
+	// 任务卡片相关元素
+	info, err := page.Evaluate(`() => {
+		const res = {cards: [], buttons: [], titles: []};
+		// 所有含「发布作品」的元素（取最内层）
+		for (const e of document.querySelectorAll('*')) {
+			const t = (e.innerText||'').trim();
+			if (!t || t.indexOf('发布作品') < 0) continue;
+			let inner = true;
+			for (const c of e.children) {
+				if ((c.innerText||'').indexOf('发布作品') >= 0) { inner = false; break; }
+			}
+			if (inner) res.titles.push(t.slice(0, 120));
+		}
+		// 所有「去完成」按钮
+		for (const b of document.querySelectorAll('button,a,div,span')) {
+			const t = (b.innerText||'').trim();
+			if (t === '去完成' || t === '已完成') {
+				const r = b.getBoundingClientRect();
+				res.buttons.push({text: t, w: Math.round(r.width), h: Math.round(r.height), visible: r.width>0 && r.height>0});
+			}
+		}
+		// 任务区块里的卡片标题
+		for (const e of document.querySelectorAll('[class*=task],[class*=card],[class*=mission]')) {
+			const t = (e.innerText||'').trim();
+			if (t && t.length < 80 && t.indexOf('\n') < 0) res.cards.push(t);
+		}
+		res.cards = [...new Set(res.cards)].slice(0, 40);
+		res.titles = [...new Set(res.titles)].slice(0, 10);
+		return res;
+	}`)
+	if err != nil {
+		out["eval_err"] = err.Error()
+	} else if m, ok := info.(map[string]any); ok {
+		out["titles"] = m["titles"]
+		out["buttons"] = m["buttons"]
+		out["cards"] = m["cards"]
+	}
+	return out, nil
+}
+
+// GrowNewPageProbe 只读诊断：打开**新版**成长中心，dump 任务卡片情况。
+//
+// 2026-11-24：旧站 developer.huaweicloud.com/grow 的任务中心已显示
+// 「当前平台任务已下线，请前往新平台参与」，navigateFromGrowthCenter
+// 在旧站找「在开发者作品展览馆中发布作品」卡片永远找不到。
+// 这个探针看新站 grow.developer.huaweicloud.com 的卡片长什么样，
+// 供改跳转链路前确认入口形态。
+func GrowNewPageProbe() (map[string]any, error) {
+	out := map[string]any{"account": config.AccountID()}
+
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, fmt.Errorf("启动 playwright 失败: %v", err)
+	}
+	defer pw.Stop()
+
+	acct := config.AccountID()
+	profile, port := galleryProfileFor(acct)
+	defer closeGalleryBrowser(port)
+	if err := ensureGalleryBrowser(profile, port); err != nil {
+		return out, err
+	}
+	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
+	if err != nil {
+		return out, fmt.Errorf("CDP 连接失败: %v", err)
+	}
+	defer br.Close()
+
+	ctx := br.Contexts()[0]
+	pages := ctx.Pages()
+	for i := len(pages) - 1; i >= 1; i-- {
+		_ = pages[i].Close()
+	}
+	page := pages[0]
+	// 新站是 Vue SPA，cookie 在 .huaweicloud.com 域上应该直接带过去
+	if _, err := page.Goto(huawei.GrowBase+"/",
+		playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(90000),
+		}); err != nil {
+		return out, fmt.Errorf("打开新成长中心失败: %v", err)
+	}
+	// SPA 渲染慢，多等几轮，轮询任务卡片出现
+	for i := 0; i < 5; i++ {
+		page.WaitForTimeout(6000)
+		body, _ := page.Locator("body").InnerText()
+		if strings.Contains(body, "发布作品") || strings.Contains(body, "任务") {
+			out["waited_rounds"] = i + 1
+			break
+		}
+	}
+
+	out["url"] = page.URL()
+	body, _ := page.Locator("body").InnerText()
+	out["body_len"] = len(body)
+	r := []rune(body)
+	if len(r) > 1600 {
+		r = r[:1600]
+	}
+	out["body"] = string(r)
+
+	info, err := page.Evaluate(`() => {
+		const res = {cards: [], buttons: [], titles: []};
+		for (const e of document.querySelectorAll('*')) {
+			const t = (e.innerText||'').trim();
+			if (!t || t.indexOf('发布作品') < 0) continue;
+			let inner = true;
+			for (const c of e.children) {
+				if ((c.innerText||'').indexOf('发布作品') >= 0) { inner = false; break; }
+			}
+			if (inner) res.titles.push(t.slice(0, 160));
+		}
+		for (const b of document.querySelectorAll('button,a,div,span')) {
+			const t = (b.innerText||'').trim();
+			if (t === '去完成' || t === '已完成' || t === '去报名' || t === '立即参与') {
+				const r = b.getBoundingClientRect();
+				res.buttons.push({text: t, w: Math.round(r.width), h: Math.round(r.height), visible: r.width>0 && r.height>0});
+			}
+		}
+		for (const e of document.querySelectorAll('[class*=task],[class*=card],[class*=mission],[class*=item]')) {
+			const t = (e.innerText||'').trim();
+			if (t && t.length < 100 && t.indexOf('\n') >= 0 && (t.indexOf('发布')>=0 || t.indexOf('Star')>=0 || t.indexOf('签到')>=0)) {
+				res.cards.push(t.slice(0, 100));
+			}
+		}
+		res.cards = [...new Set(res.cards)].slice(0, 40);
+		res.titles = [...new Set(res.titles)].slice(0, 10);
+		return res;
+	}`)
+	if err != nil {
+		out["eval_err"] = err.Error()
+	} else if m, ok := info.(map[string]any); ok {
+		out["titles"] = m["titles"]
+		out["buttons"] = m["buttons"]
+		out["cards"] = m["cards"]
+	}
+	return out, nil
+}
+
+// GalleryClickProbe 只读诊断：复刻 navigateFromGrowthCenter 的卡片查找
+// 逻辑（不真点），打印每个候选卡片的尺寸和内层按钮，定位
+// 「页面有卡片却点不中」时的过滤条件问题。
+func GalleryClickProbe() (map[string]any, error) {
+	out := map[string]any{"account": config.AccountID()}
+
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, fmt.Errorf("启动 playwright 失败: %v", err)
+	}
+	defer pw.Stop()
+
+	acct := config.AccountID()
+	profile, port := galleryProfileFor(acct)
+	defer closeGalleryBrowser(port)
+	if err := ensureGalleryBrowser(profile, port); err != nil {
+		return out, err
+	}
+	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
+	if err != nil {
+		return out, fmt.Errorf("CDP 连接失败: %v", err)
+	}
+	defer br.Close()
+
+	ctx := br.Contexts()[0]
+	pages := ctx.Pages()
+	for i := len(pages) - 1; i >= 1; i-- {
+		_ = pages[i].Close()
+	}
+	page := pages[0]
+	if _, err := page.Goto(huawei.GrowBase+"/",
+		playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(90000),
+		}); err != nil {
+		return out, fmt.Errorf("打开新成长中心失败: %v", err)
+	}
+	for i := 0; i < 7; i++ {
+		page.WaitForTimeout(6000)
+		body, _ := page.Locator("body").InnerText()
+		if strings.Contains(body, "发布作品") {
+			break
+		}
+	}
+
+	// 复刻生产逻辑：找含标题的最小卡片 + 它内部的「去完成」，
+	// 但把每个候选的宽高都记下来，看是不是被 width/height 过滤掉了
+	info, err := page.Evaluate(`() => {
+		const res = {candidates: [], buttonsInBest: null};
+		let best = null, bestArea = 1e18;
+		for (const e of document.querySelectorAll('*')) {
+			const t = e.innerText || '';
+			if (t.indexOf('在开发者作品展览馆中发布作品') < 0) continue;
+			const r = e.getBoundingClientRect();
+			res.candidates.push({
+				tag: e.tagName, cls: (e.className||'').toString().slice(0,60),
+				w: Math.round(r.width), h: Math.round(r.height),
+				passes: (r.width >= 150 && r.width <= 1200 && r.height >= 40),
+			});
+			if (r.width < 150 || r.width > 1200 || r.height < 40) continue;
+			const area = r.width * r.height;
+			if (area < bestArea) { bestArea = area; best = e; }
+		}
+		if (best) {
+			res.buttonsInBest = [];
+			for (const b of best.querySelectorAll('button,a,div,span')) {
+				const t = (b.innerText||'').trim();
+				if (!t) continue;
+				const r = b.getBoundingClientRect();
+				res.buttonsInBest.push({text: t.slice(0,20), tag: b.tagName, w: Math.round(r.width), h: Math.round(r.height)});
+			}
+			res.buttonsInBest = res.buttonsInBest.slice(0, 20);
+		}
+		res.candidates = res.candidates.slice(0, 30);
+		return res;
+	}`)
+	if err != nil {
+		out["eval_err"] = err.Error()
+	} else if m, ok := info.(map[string]any); ok {
+		out["candidates"] = m["candidates"]
+		out["buttonsInBest"] = m["buttonsInBest"]
+	}
+	return out, nil
+}
+
+// GalleryShellPeek 只读诊断：连上热情号正在跑的 DevSpace 会话，
+// 把 AI Shell 当前的可见文本拉出来（前 2500 字），看 AI 卡在哪一步。
+// 只读，不发消息、不点任何东西。
+func GalleryShellPeek() (map[string]any, error) {
+	out := map[string]any{"account": config.AccountID()}
+	acct := config.AccountID()
+	_, port := galleryProfileFor(acct)
+
+	// 浏览器必须是活的（gallery-publish 任务可能还在跑）
+	if ok, _ := runLocal("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+		"--max-time", "3", "http://127.0.0.1:"+port+"/json/version"); strings.TrimSpace(ok) != "200" {
+		out["browser"] = "closed"
+		return out, nil
+	}
+	out["browser"] = "alive port=" + port
+
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, err
+	}
+	defer pw.Stop()
+	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
+	if err != nil {
+		return out, err
+	}
+	defer br.Close()
+	ctx := br.Contexts()[0]
+	for _, p := range ctx.Pages() {
+		out["page_url"] = clip(p.URL(), 100)
+		if !strings.Contains(p.URL(), "devstation") {
+			continue
+		}
+		// 优先抓 aishell iframe（AI 对话在里面），抓不到再退回整页
+		for _, f := range p.Frames() {
+			if strings.Contains(f.URL(), "workspace.developer.huaweicloud.com") &&
+				strings.Contains(f.URL(), "/aishell") {
+				txt, _ := f.InnerText("body")
+				r := []rune(txt)
+				if len(r) > 2500 {
+					r = r[len(r)-2500:] // 取末尾（AI 最新输出在底部）
+				}
+				out["aishell_tail"] = string(r)
+				out["frame_url"] = clip(f.URL(), 100)
+				break
+			}
+		}
+		if _, ok := out["aishell_tail"]; !ok {
+			txt, _ := p.Locator("body").InnerText()
+			r := []rune(txt)
+			if len(r) > 2500 {
+				r = r[len(r)-2500:]
+			}
+			out["page_tail"] = string(r)
+		}
+		break
+	}
+	return out, nil
+}
+
+// GalleryShellReply 诊断用：往当前账号的 aishell 输入框发一条消息。
+// 供卡死会话的应急处理（如 AI 在等「新建/复用」二选一）。
+func GalleryShellReply(msg string) (map[string]any, error) {
+	out := map[string]any{"sent": false, "msg": msg}
+	acct := config.AccountID()
+	_, port := galleryProfileFor(acct)
+	if ok, _ := runLocal("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+		"--max-time", "3", "http://127.0.0.1:"+port+"/json/version"); strings.TrimSpace(ok) != "200" {
+		return out, fmt.Errorf("浏览器未运行（端口 %s）", port)
+	}
+	pw, err := playwright.Run()
+	if err != nil {
+		return out, err
+	}
+	defer pw.Stop()
+	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
+	if err != nil {
+		return out, err
+	}
+	defer br.Close()
+	ctx := br.Contexts()[0]
+	for _, p := range ctx.Pages() {
+		if !strings.Contains(p.URL(), "devstation") {
+			continue
+		}
+		for _, f := range p.Frames() {
+			if !(strings.Contains(f.URL(), "workspace.developer.huaweicloud.com") &&
+				strings.Contains(f.URL(), "/aishell")) {
+				continue
+			}
+			if err := sendToAIShell(p, f, msg); err != nil {
+				out["err"] = err.Error()
+				return out, err
+			}
+			out["sent"] = true
+			return out, nil
+		}
+	}
+	return out, fmt.Errorf("未找到 aishell iframe")
 }
 
 // dismissGalleryDialogs 处理 DevSpace 的四道开通/协议弹窗。
@@ -1016,10 +1403,7 @@ func sendToAIShell(page playwright.Page, shell playwright.Frame, msg string) err
 		}
 	}
 	page.WaitForTimeout(1500)
-	// contenteditable 多行文本 Fill 后 InnerText 可能为空（内容在子元素里），
-	// 用 TextContent 兜底；两者都空才是真的没填进去。
-	valText, _ := editor.TextContent()
-	if valInner, _ := editor.InnerText(); strings.TrimSpace(valInner) == "" && strings.TrimSpace(valText) == "" {
+	if val, _ := editor.InnerText(); strings.TrimSpace(val) == "" {
 		return fmt.Errorf("输入框内容为空")
 	}
 
@@ -1127,7 +1511,7 @@ func waitForInputIdle(page playwright.Page, shell playwright.Frame, deadline tim
 //
 // 现在要求：命中信号后，还要连续稳定 N 轮（约 1 分钟）才认定结束。
 func waitForSignal(page playwright.Page, shell playwright.Frame, signals []string, deadline time.Time) error {
-	baseline := len(frameTextOf(shell))
+	baselineText := frameTextOf(shell)
 	lastLog := time.Now()
 	hit := false
 	stable := 0
@@ -1136,9 +1520,18 @@ func waitForSignal(page playwright.Page, shell playwright.Frame, signals []strin
 		page.WaitForTimeout(8000)
 		dismissCWDialog(shell)
 		txt := frameTextOf(shell)
-		var fresh string
-		if len(txt) > baseline {
-			fresh = txt[baseline:]
+		// fresh 不能用长度切片：AI Shell 是虚拟滚动列表，DOM 只保留
+		// 近期消息，文本总长会在 ~15 万字符处封顶 —— 旧内容被裁掉后
+		// len(txt) 不再增长，而新消息（如「发布成功」）恰好落在被裁掉的
+		// 区间里，长度切片的 fresh 就漏掉了信号（2026-11-26 实测：
+		// 发布明明成功，等待循环到超时都没命中）。
+		// 改成内容后缀对齐：先假设 txt 是 baseline 的超集（尾部对齐），
+		// 找不到就用「baseline 尾部 200 字符」在 txt 里定位分界点。
+		fresh := txt
+		if i := strings.LastIndex(txt, tailOf(baselineText, 200)); i >= 0 {
+			fresh = txt[i:]
+		} else if len(txt) > len(baselineText) {
+			fresh = txt[len(baselineText):] // 兜底：老逻辑
 		}
 		busy := aiIsBusy(shell)
 
@@ -1188,13 +1581,6 @@ func waitForOAuthURL(page playwright.Page, shell playwright.Frame, deadline time
 
 		txt := frameTextOf(shell)
 		busy := aiIsBusy(shell)
-		// AI 可能用已存的 GitCode 凭据直接完成发布，根本不输出登录链接。
-		// 检测到发布成功信号就返回特殊值，主流程跳过授权+选活动直接收尾。
-		if strings.Contains(txt, "workId=") || strings.Contains(txt, "发布成功") ||
-			strings.Contains(txt, "#status=201") || strings.Contains(txt, "积分领取请求已提交") {
-			logStep("  检测到作品已直接发布成功（无需 GitCode 授权）")
-			return "__PUBLISHED__", nil
-		}
 		all := re.FindAllString(txt, -1)
 		if len(all) > 0 && !busy {
 			lastURL = all[len(all)-1]
@@ -1634,6 +2020,15 @@ func clip(s string, n int) string {
 		return string(r[:n]) + "..."
 	}
 	return s
+}
+
+// tailOf 取字符串末尾 n 个 rune（不含省略号）。
+func tailOf(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[len(r)-n:])
 }
 
 func logStep(format string, args ...any) {
