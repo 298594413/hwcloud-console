@@ -44,10 +44,10 @@ type Server struct {
 	loginFailMu sync.Mutex
 	loginFailAt map[string]time.Time
 
-	// 积分缓存：前端每 45 秒轮询账号列表，积分变得很慢，
-	// 每次都查远程接口会把列表页拖到超时。缓存 60 秒。
-	beansMu    sync.Mutex
-	beansCache map[string]beanEntry
+	// 积分缓存已迁移到 points_cache.go（跨进程持久化，state/points_cache.json）。
+	// 2026-11-23：旧的 60 秒内存缓存（beansCache）被它替代 ——
+	// CLI 定时任务是独立进程，内存缓存在那边写不进面板进程，
+	// 落盘缓存才能让「CLI 跑完任务 → 面板显示新积分」成立。
 
 	// 账号探测结果缓存 + 后台刷新单飞标志。
 	//
@@ -81,12 +81,6 @@ type jobState struct {
 	Ended   time.Time      `json:"ended"`
 }
 
-// beanEntry 是积分缓存项。
-type beanEntry struct {
-	val int
-	at  time.Time
-}
-
 // pendingAccount 是「待定账号」：密码已验证通过，但登录流程还没走完。
 // 只有登录成功后才真正写进 store，失败就丢掉，列表里不会出现。
 type pendingAccount struct {
@@ -108,7 +102,6 @@ func NewServer(addr string) (*Server, error) {
 		addr:        addr,
 		pending:     map[string]pendingAccount{},
 		loginFailAt: map[string]time.Time{},
-		beansCache:  map[string]beanEntry{},
 		probeCache:  map[string]probeSnapshot{},
 		jobs:        map[string]*jobState{},
 	}, nil
@@ -413,6 +406,12 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	//   - 立刻用上次探测结果（缓存）组装响应
 	//   - 同时起一个后台 goroutine 去刷新，前端下次轮询就能看到新值
 	//   - 同一时刻只允许一个刷新在跑，避免任务堆积
+	//
+	// 2026-11-23 积分改为**纯缓存显示**：
+	// 轮询路径不再查远程接口（以前 beansCache 未命中时会现查，会话稍有不稳
+	// 就触发整条重登链路，列表页也跟着变慢）。积分只有做完任务/显式操作
+	// 才变，由那些时机写持久缓存（见 points_cache.go），这里只读缓存 ——
+	// 没有缓存时显示 -1（前端显示 —），不阻塞、不联网。
 	beansOf := make(map[string]int, len(list))
 	for i := range list {
 		a := &list[i]
@@ -423,9 +422,11 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 			a.RemainDays = snap.Remain
 			a.LastCheck = snap.At.Format("2006-01-02 15:04:05")
-			beansOf[a.ID] = snap.Beans
+		}
+		if e, ok := cachedPointsEntry(a.ID); ok {
+			beansOf[a.ID] = e.Points
 		} else {
-			// 没有缓存时用磁盘上的旧值，别让字段是空的
+			// 无缓存显示 -1（前端显示 —），绝不现查
 			beansOf[a.ID] = -1
 		}
 	}
@@ -558,47 +559,18 @@ func (s *Server) probeAccountTry(id string) bool {
 
 // probeAccountFull 同 probeAccount，额外返回积分（beans）。
 //
-// 积分单独取：它在 /growth/bonus-beans，和会话检查不是同一个接口。
-// 账号离线时接口会失败，这里返回 -1 表示「取不到」，前端显示成 —，
-// 不要显示成 0（0 会被误读成「积分清零了」）。
-//
-// 积分有 60 秒缓存：handleAccounts 会被前端每 45 秒轮询一次，
-// 每次都查一遍远程接口会让列表页明显变慢，而积分本来就变得很慢。
+// 2026-11-23 积分改为**纯缓存**：探测（会话检查）本身仍照常做，
+// 但积分一律读持久缓存（points_cache.go），不再远程现查 ——
+// 探测只应该回答「账号在不在线」，不该顺带触发积分接口的重登链路。
+// 缓存由「做完任务 / 点积分按钮 / 推送」等显式时机更新。
+// 返回 -1 表示「没有缓存」，前端显示 —，不要显示成 0
+// （0 会被误读成「积分清零了」）。
 func (s *Server) probeAccountFull(id string) (bool, string, float64, int) {
 	var alive bool
 	var username string
 	var remain float64
 	beans := -1
 
-	// 积分缓存：命中就不用再去远程查。
-	//
-	// 注意这里必须在拿账号锁**之前**读缓存，且只在同一把锁内使用缓存值 ——
-	// 见下面「为什么必须合并成一次 withAccountTry」的说明。
-	beansCached, beansHit := 0, false
-	s.beansMu.Lock()
-	if e, ok := s.beansCache[id]; ok && time.Since(e.at) < 60*time.Second {
-		beansCached, beansHit = e.val, true
-	}
-	s.beansMu.Unlock()
-
-	// 用 TryLock：长任务（保活 / 周常 / 云实验）持锁期间拿不到锁，
-	// 直接退回上次缓存，而不是把请求排到队列里干等。
-	//
-	// 【必须一次拿锁做完会话检查 + 取积分】
-	//
-	// 这里原来写的是两次独立的 withAccountTry：
-	//   第一次：SessionInfo()（读 cookies.json 判会话）
-	//   第二次：huawei.New("").Beans()（读同一份 cookies 取积分）
-	// 两次之间锁会释放，而 config.SetAccount 是**进程级全局变量**。
-	// 只要中间有别的 goroutine 拿了锁并把 accountID 改成 B，
-	// 第二次就会读 B 的 cookies，把 B 的积分记到 A 头上。
-	//
-	// 实测症状（2026-11-02）：面板上 4 个账号里有两个显示同一个
-	// 用户名 yd_260581878、同一份积分 430 —— 那就是串号。
-	// 用户一眼就看出「直接混乱了都」。
-	//
-	// 会话检查和积分都依赖 config.CookieFile()（= 全局 accountID），
-	// 所以它们必须在**同一次**持锁期间完成，不能拆开。
 	ok := s.withAccountTry(id, func() any {
 		info, err := task.SessionInfo()
 		if err != nil {
@@ -613,23 +585,6 @@ func (s *Server) probeAccountFull(id string) (bool, string, float64, int) {
 		if v, ok := info["auth_remaining_days"].(float64); ok {
 			remain = v
 		}
-		if !alive {
-			return nil
-		}
-		if beansHit {
-			beans = beansCached
-			return nil
-		}
-		// 2026-11-23：积分改从新版成长中心取（旧 bonus-beans 已下线）。
-		if gs, err := huawei.NewGrowSession(); err == nil {
-			if n, err := gs.Points(); err == nil {
-				beans = n
-				return nil
-			}
-		}
-		if sess, err := huawei.New(""); err == nil {
-			beans = sess.Beans()
-		}
 		return nil
 	})
 	if !ok {
@@ -640,10 +595,9 @@ func (s *Server) probeAccountFull(id string) (bool, string, float64, int) {
 		return false, "", 0, -1
 	}
 
-	if beans >= 0 && !beansHit {
-		s.beansMu.Lock()
-		s.beansCache[id] = beanEntry{val: beans, at: time.Now()}
-		s.beansMu.Unlock()
+	// 积分只读持久缓存（不联网）。
+	if e, hit := cachedPointsEntry(id); hit {
+		beans = e.Points
 	}
 	return alive, username, remain, beans
 }
@@ -903,6 +857,17 @@ func floatOf(v any) float64 {
 	return f
 }
 
+// intOf 把 any 安全转成 int；非数值（nil、缺失）返回 -1。
+func intOf(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	if i, ok := v.(int); ok {
+		return i
+	}
+	return -1
+}
+
 // handleCheckAccount 检查单个账号。
 func (s *Server) handleCheckAccount(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
@@ -940,13 +905,22 @@ func (s *Server) handleCheckAccount(w http.ResponseWriter, r *http.Request) {
 	if v, ok := info["auth_remaining_days"].(float64); ok {
 		out["remain_days"] = v
 	}
+	// 「检查」是显式操作：顺手现查一次新站积分并写缓存。
+	// 查不到不改缓存（保持上次的值），也不把失败当成错误返回 ——
+	// 检查按钮的主任务是会话状态，积分只是顺带。
+	if n, ok := refreshAccountBeans(id); ok {
+		out["beans"] = n
+	} else if e, ok := cachedPointsEntry(id); ok {
+		out["beans"] = e.Points
+		out["beans_stale"] = true
+	}
 	// 顺手更新探测缓存，账号卡片下次刷新能直接看到
 	s.probeMu.Lock()
 	s.probeCache[id] = probeSnapshot{
 		Alive:    boolOf(info["alive"]),
 		Username: strOf(info["username"]),
 		Remain:   floatOf(info["auth_remaining_days"]),
-		Beans:    -1,
+		Beans:    intOf(out["beans"]),
 		At:       time.Now(),
 	}
 	s.probeMu.Unlock()
@@ -1067,6 +1041,10 @@ func taskLabel(name string) string {
 		return "Star"
 	case "eventjoin":
 		return "活动报名"
+	case "grape":
+		return "Star Grape"
+	case "ict":
+		return "ICT创新赛"
 	case "gitcode":
 		return "GitCode"
 	case "bindgitcode":
@@ -1101,6 +1079,14 @@ func taskLabel(name string) string {
 		return "鸿蒙Star状态"
 	case "labs":
 		return "实验列表"
+	case "ai-native-daily":
+		return "AI云原生实践"
+	case "ai-native-weekly":
+		return "AI云原生提Issue"
+	case "ai-native-status":
+		return "AI云原生状态"
+	case "ai-native-bind":
+		return "AI云原生绑定GitCode"
 	}
 	return name
 }
@@ -1281,8 +1267,14 @@ func (s *Server) finishJob(jobID string, res map[string]any, errMsg string) {
 	}
 	s.jobMu.Unlock()
 
+	// 2026-11-23：任务结束后现查积分写持久缓存（显式更新时机）。
+	// 放 goroutine：finishJob 之后马上要发推送、前端也在轮询 /api/jobs，
+	// 别让一次积分查询（最多 25 秒超时）拖住任何一条路径。
 	if notifyInfo != nil {
-		go s.notifyJobDone(notifyInfo)
+		go func() {
+			s.refreshBeansAfterJob(notifyInfo)
+			go s.notifyJobDone(notifyInfo)
+		}()
 	}
 }
 
@@ -1463,11 +1455,11 @@ func (s *Server) pushBeanLines(n *jobNotify) (lines []beanLine, total int, anyOK
 	return lines, total, anyOK
 }
 
-// beansForNotify 只现查任务后的积分；失败显示未知，不回退到旧缓存。
+// beansForNotify 通知用的积分：优先现查（这是任务刚结束的显式时机），
+// 现查成功顺带写缓存；失败回读缓存，缓存也没有才显示未知。
 //
 // 2026-11-23 起优先走新版成长中心 /user/info 的 total_points。
-// 旧 devdata 积分接口已下线（403 not login），若新站取不到再尝试旧会话，
-// 两者都失败才标记「未知」。
+// 旧 devdata 积分接口已下线（403 not login），保留旧会话作最后兜底。
 func (s *Server) beansForNotify(id string) (int, bool) {
 	dir := filepath.Join(config.Root(), "accounts", id, "state")
 	if id == "" {
@@ -1475,13 +1467,20 @@ func (s *Server) beansForNotify(id string) (int, bool) {
 	}
 	if sess, err := newGrowNotifySession(dir); err == nil {
 		if n, err := sess.Points(); err == nil {
+			storePointsEntry(id, n)
 			return n, true
 		}
 	}
 	if sess, err := newNotifySession(dir); err == nil {
 		if n, err := sess.BeansE(); err == nil {
+			storePointsEntry(id, n)
 			return n, true
 		}
+	}
+	// 两条现查路径都失败（会话抖动/网络问题）：回读持久缓存，
+	// 推送里显示的是最近的积分，比「未知」有用。
+	if e, ok := cachedPointsEntry(id); ok {
+		return e.Points, true
 	}
 	return 0, false
 }
@@ -1516,26 +1515,34 @@ const batchAllID = "all"
 //
 // 匹配串来自成长中心的真实 task_tag（2026-11-23 新版接口实测）。
 //
-// 新清单（10 项）：
+// 新清单（2026-11-27 起 11 项）：
 //
 //	DAILY   每日签到 / 体验AI DevSpace / 每日浏览一个鸿蒙案例 / Star一个鸿蒙案例代码仓
+//	        / 体验AI云原生实践案例
 //	WEEKLY  每周Star一个Agent代码仓 / 每周提Issue / 每周实践一次鸿蒙案例
+//	        / 给AI云原生开发实践中心提 Issue
 //	MONTHLY 在开发者作品展览馆中发布作品
 //	LIMIT   Star开源项目Grape代码仓 / 报名华为ICT大赛创新赛
 //
 // 注意：新清单**没有「每日发布文章」**，旧 blog 项已移除，
 // 否则整号预检永远判「没做完」，每天仍会白跑发文章。
+//
+// 2026-11-27 新增的 ai_native_* 两项必须加进来：否则整号预检会
+// 认为账号已全做完而直接跳过，新任务永远不会被跑（和当年鸿蒙任务
+// 漏加 batchMustDo 是同一类问题）。
 var batchMustDo = map[string][]string{
 	"daily": {
 		huawei.TagDailyLogin,
 		huawei.TagDevSpace,
 		huawei.TagHMDailyCaseView,
 		huawei.TagHMStarCaseRepo,
+		huawei.TagAINativeDailyCase,
 	},
 	"weekly": {
 		huawei.TagStarPracticeRepo,
 		huawei.TagIssuePracticeRepo,
 		huawei.TagHMWeeklyCase,
+		huawei.TagAINativeWeeklyIssue,
 	},
 	"gallery-publish": {
 		huawei.TagPublishGallery,
@@ -1797,6 +1804,13 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 			results = append(results, ar)
 
 			svcLog("[batch] %s %s → ok=%v %s", jobID, label, ar.OK, clipStr(ar.Msg, 120))
+
+			// 2026-11-23：每个账号跑完后现查积分写缓存（显式更新时机）。
+			// keepalive 不产积分，跳过。
+			if name != "keepalive" {
+				refreshAccountBeans(acc.ID)
+			}
+
 			// 账号之间留间隔，避免连续请求触发风控。保活很快，间隔小一点。
 			if idx < len(list)-1 {
 				gap := 8 * time.Second
@@ -2207,16 +2221,36 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if name == "beans" {
-			n, err := sess.BeansE()
-			if err != nil {
-				writeJSON(w, map[string]any{"error": err.Error()})
+			// 2026-11-23：用户点「积分」是**显式操作**，此刻现查新站并写缓存。
+			// 用账号目录构造会话（不碰进程级全局 accountID，见 tasks 分支说明）。
+			// 查询失败时回读缓存：缓存有值就显示缓存值并标 stale，
+			// 没有缓存才报错 —— 避免会话抖动让面板积分直接消失。
+			gs, gerr := huawei.NewGrowSessionForAccount(stateDir)
+			if gerr != nil {
+				writeJSON(w, map[string]any{"error": "读取会话失败：" + gerr.Error()})
 				return
 			}
-			// 顺手更新缓存，面板卡片下次刷新就能看到新积分
-			s.beansMu.Lock()
-			s.beansCache[id] = beanEntry{val: n, at: time.Now()}
-			s.beansMu.Unlock()
-			writeJSON(w, map[string]any{"beans": n, "username": sess.Username})
+			n, perr := gs.Points()
+			if perr != nil {
+				if e, ok := cachedPointsEntry(id); ok {
+					writeJSON(w, map[string]any{
+						"beans":    e.Points,
+						"username": "",
+						"stale":    true,
+						"cached_at": e.At.Format("2006-01-02 15:04"),
+						"msg":      "现查失败（" + perr.Error() + "），显示 " + e.At.Format("01-02 15:04") + " 的缓存值",
+					})
+					return
+				}
+				writeJSON(w, map[string]any{"error": "读取新版成长中心积分失败：" + perr.Error()})
+				return
+			}
+			storePointsEntry(id, n)
+			uname := ""
+			if u, uerr := gs.UserInfo(); uerr == nil {
+				uname = u.DomainName
+			}
+			writeJSON(w, map[string]any{"beans": n, "username": uname})
 			return
 		}
 
@@ -2230,36 +2264,73 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		missions, err := huawei.TasksByStar(sess, 1, 2, 3, 4, 5)
-		if err != nil {
-			writeJSON(w, map[string]any{"error": err.Error()})
+		// 2026-11-23：任务列表改走新版成长中心。
+		// 旧 devdata 的 TasksByStar 已下线，会返回空列表 → 面板显示「没有任务」。
+		//
+		// 这里必须用 NewGrowSessionForAccount(stateDir)，不能用 NewGrowSession()：
+		// 本分支刻意不拿全局锁、也不调 config.SetAccount，全局 accountID
+		// 还停在上一个任务的值上。早先就是因此读到别的账号（或空）cookie，
+		// Tasks() 返回未登录错误后被静默吞掉，落回旧接口得到空列表。
+		if gs, gerr := huawei.NewGrowSessionForAccount(stateDir); gerr == nil {
+			if tasks, terr := gs.Tasks(); terr == nil {
+				list := make([]map[string]any, 0, len(tasks))
+				for _, t := range tasks {
+					done := t.Finished()
+					completed := 0
+					if t.CompletedTimes != nil {
+						completed = *t.CompletedTimes
+					}
+					limit := 0
+					if t.TaskLimit != nil {
+						limit = *t.TaskLimit
+					}
+					list = append(list, map[string]any{
+						"title":        t.Title,
+						"tag":          t.TaskTag,
+						"cycle":        t.CycleType,
+						"degree":       cycleDegree(t.CycleType),
+						"bonus":        t.Points,
+						"done":         done,
+						"times":        completed,
+						"limit":        limit,
+						"url":          t.URL,
+						"description":  t.Description,
+						"category":     t.CategoryName,
+					})
+				}
+				writeJSON(w, map[string]any{"tasks": list, "backend": "grow-new"})
+				return
+			} else {
+				// 旧接口已下线，不要再拿它兜底：TasksByStar 返回空列表会让
+				// 前端显示「没有任务」，把会话问题伪装成「这个号没任务」。
+				writeJSON(w, map[string]any{
+					"error":   "读取新版成长中心任务失败：" + terr.Error(),
+					"backend": "grow-new",
+				})
+				return
+			}
+		} else {
+			writeJSON(w, map[string]any{
+				"error": "读取会话失败：" + gerr.Error(),
+				"backend": "grow-new",
+			})
 			return
 		}
-		list := make([]map[string]any, 0, len(missions))
-		for _, m := range missions {
-			list = append(list, map[string]any{
-				"title":  m.Title,
-				"degree": m.Degree,
-				"bonus":  m.Bonus,
-				"done":   m.IsFinish == 1,
-			})
-		}
-		writeJSON(w, map[string]any{"tasks": list})
-		return
 	}
 
 	result := s.withAccount(id, func() any {
 		switch name {
 		case "sign":
-			sess, err := huawei.New("")
+			// 2026-11-23：签到改走新版成长中心。
+			// 旧 devdata 的 AutoSign 已下线：查询阶段就返回 HTTP 500
+			// `The sign-in behavior is bound to more than one mission.`，
+			// 面板点「签到」永远报错。新站 /user/sign-in 幂等，重复点无副作用。
+			res, err := s.growSign()
 			if err != nil {
 				return map[string]any{"error": err.Error()}
 			}
-			already, err := sess.AutoSign()
-			if err != nil {
-				return map[string]any{"error": err.Error()}
-			}
-			return map[string]any{"already_signed": already}
+			res["already_signed"] = res["already"] == true || res["signed"] == true
+			return res
 
 		case "devspace":
 			res, err := task.TrackDevSpace()
@@ -2511,6 +2582,81 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			}
 			return res
 
+		case "grape":
+			// Star 开源项目 Grape 代码仓（新清单一次性 +50）。
+			// 判据在成长中心，绑定态在实践中心 /api/github/status；
+			// 没绑 GitHub 会如实返回 need_bind，不伪造成功。
+			res, err := task.StarGrapeRepo(false)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ict":
+			// 报名华为 ICT 大赛创新赛（新清单一次性 +350）。
+			// 只做只读探测：报名/实名为人工步骤，这里如实回报当前卡在哪一步。
+			res, err := task.ICTInnovationStatus(false)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ai-native-daily":
+			// 体验AI云原生实践案例（DAILY +30，2026-11-27 新增）。
+			// 纯协议：华为云 cookie 换 aidevbp token，上报 practice-starts。
+			stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+			sess, serr := huawei.NewForAccount(stateDir)
+			if serr != nil {
+				return map[string]any{"error": "建会话失败: " + serr.Error()}
+			}
+			res, err := task.RunAINativeDailyCase(sess)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ai-native-weekly":
+			// 给AI云原生开发实践中心提 Issue（WEEKLY +60，2026-11-27 新增）。
+			// 未绑定 GitCode OAuth 时返回 need_manual，不伪造成功。
+			stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+			sess, serr := huawei.NewForAccount(stateDir)
+			if serr != nil {
+				return map[string]any{"error": "建会话失败: " + serr.Error()}
+			}
+			title, body := aiNativeIssueTemplate()
+			res, err := task.RunAINativeWeeklyIssue(sess, title, body)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ai-native-status":
+			// 只读查询两个 AI 云原生任务的完成状态（诊断用）。
+			stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+			sess, serr := huawei.NewForAccount(stateDir)
+			if serr != nil {
+				return map[string]any{"error": "建会话失败: " + serr.Error()}
+			}
+			res, err := task.AINativeStatus(sess)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
+		case "ai-native-bind":
+			// 用账号已保存的 GitCode 会话完成 aidevbp 侧 OAuth 绑定。
+			// 授权页需要 headed 浏览器（DISPLAY=:99），约 15-30 秒。
+			stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+			sess, serr := huawei.NewForAccount(stateDir)
+			if serr != nil {
+				return map[string]any{"error": "建会话失败: " + serr.Error()}
+			}
+			res, err := task.BindGitCodeOAuth(sess, stateDir, false)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return res
+
 		case "daily":
 			return s.runDaily()
 
@@ -2571,6 +2717,13 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	// 任务后刷新状态
 	alive, username, remain := s.probeAccount(id)
 	s.store.MarkChecked(id, alive, username, remain, "")
+
+	// 2026-11-23：做完任务后现查一次积分写缓存（显式更新时机）。
+	// 只对「产积分」的任务查：查询/工具类（tasks/beans/session/check/...）
+	// 不产积分，查了也是原值。失败不报错 —— 缓存保持旧值即可。
+	if pushWorthyTask(name) {
+		refreshAccountBeans(id)
+	}
 
 	_ = acc
 	writeJSON(w, result)
@@ -3922,6 +4075,13 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		results = append(results, ar)
 		svcLog("[batch-cli] %s → ok=%v %s", label, ar.OK, clipStr(ar.Msg, 100))
 
+		// 2026-11-23：每个账号跑完后现查积分写缓存（显式更新时机）。
+		// CLI 是独立进程，写进 points_cache.json 后面板进程直接能读到新值。
+		// keepalive 不产积分，跳过。
+		if name != "keepalive" {
+			refreshAccountBeans(acc.ID)
+		}
+
 		if i < len(list)-1 {
 			gap := 8
 			if name == "keepalive" {
@@ -4041,7 +4201,7 @@ func (s *Server) runDaily() map[string]any {
 	}
 
 	// 1. 签到（新版成长中心）
-	svcLog("[daily] 步骤1/5 签到…")
+	svcLog("[daily] 步骤1/6 签到…")
 	if res, err := s.growSign(); err != nil {
 		svcLog("[daily] 签到失败: %v", err)
 		steps = append(steps, map[string]any{"name": "签到", "ok": false, "msg": err.Error()})
@@ -4064,7 +4224,7 @@ func (s *Server) runDaily() map[string]any {
 	// 实测 2026-11-07 浏览器打开实践中心 → 点「前往AI DevSpace实践」
 	// → 进入 AI 开发者空间后，成长中心「每日体验AI DevSpace」变成已完成。
 	if !skipIfDone("DevSpace", huawei.TagDevSpace) {
-		svcLog("[daily] 步骤2/5 DevSpace（浏览器）…")
+		svcLog("[daily] 步骤2/6 DevSpace（浏览器）…")
 		if res, err := task.RunDevSpaceBrowser(nil, false); err != nil {
 			svcLog("[daily] DevSpace 失败: %v", err)
 			steps = append(steps, map[string]any{"name": "DevSpace", "ok": false, "msg": err.Error()})
@@ -4093,7 +4253,7 @@ func (s *Server) runDaily() map[string]any {
 		}
 	}
 	if needBlog {
-		svcLog("[daily] 步骤3/5 发文章（浏览器）…")
+		svcLog("[daily] 步骤3/6 发文章（浏览器）…")
 		if raw, err := os.ReadFile(filepath.Join(config.DataDir(), "blog_post.md")); err != nil {
 			svcLog("[daily] 发文章缺少 blog_post.md")
 			steps = append(steps, map[string]any{"name": "发文章", "ok": false, "msg": "缺少 data/blog_post.md"})
@@ -4130,7 +4290,7 @@ func (s *Server) runDaily() map[string]any {
 	stateDir := filepath.Join(config.Root(), "accounts", config.AccountID(), "state")
 
 	if !skipIfDone("鸿蒙浏览案例", huawei.TagHMDailyCaseView) {
-		svcLog("[daily] 步骤4/5 鸿蒙每日浏览案例（浏览器）…")
+		svcLog("[daily] 步骤4/6 鸿蒙每日浏览案例（浏览器）…")
 		if sess, err := huawei.NewForAccount(stateDir); err != nil {
 			svcLog("[daily] 鸿蒙浏览失败（建会话）: %v", err)
 			steps = append(steps, map[string]any{"name": "鸿蒙浏览案例", "ok": false, "msg": err.Error()})
@@ -4149,7 +4309,7 @@ func (s *Server) runDaily() map[string]any {
 
 	// 用精确 tag 判断，避免与周常「每周Star一个Agent开发实践中心代码仓」混淆。
 	if !skipIfDone("鸿蒙Star", huawei.TagHMStarCaseRepo) {
-		svcLog("[daily] 步骤5/5 鸿蒙 Star 案例仓（浏览器）…")
+		svcLog("[daily] 步骤5/6 鸿蒙 Star 案例仓（浏览器）…")
 		if sess, err := huawei.NewForAccount(stateDir); err != nil {
 			steps = append(steps, map[string]any{"name": "鸿蒙Star", "ok": false, "msg": err.Error()})
 		} else if res, err := s.runHarmonyStarBrowserWithRelogin(sess, stateDir); err != nil {
@@ -4192,6 +4352,38 @@ func (s *Server) runDaily() map[string]any {
 		}
 	}
 
+	// 6. AI 云原生开发实践中心：每日体验一个实践案例（DAILY +30）
+	//
+	// 2026-11-27 新增。站点 aidevbp.developer.huaweicloud.com，和成长中心
+	// 不是同一套会话：要用华为云 cookie 换本站 Bearer token（纯协议可行）。
+	// 判定点是「浏览案例 >30 秒 + 点开始实践」，这里如实上报 dwell_ms=31s。
+	// 纯协议已验证：上报后 completion.daily_practice.completed 立即为 true。
+	if !skipIfDone("AI云原生实践", huawei.TagAINativeDailyCase) {
+		svcLog("[daily] 步骤6/6 AI云原生实践案例…")
+		if sess, serr := huawei.NewForAccount(stateDir); serr != nil {
+			svcLog("[daily] AI云原生实践失败（建会话）: %v", serr)
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": serr.Error()})
+		} else if res, err := task.RunAINativeDailyCase(sess); err != nil {
+			svcLog("[daily] AI云原生实践失败: %v", err)
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": err.Error()})
+		} else if done, _ := res["completed"].(bool); done || res["already"] == true {
+			svcLog("[daily] AI云原生实践完成")
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": true, "msg": "+30", "detail": res})
+		} else if pending, _ := res["pending_check"].(bool); pending {
+			// 已上报但服务端未结算：不是失败，留给下次跑（重跑会先查状态）。
+			msg, _ := res["msg"].(string)
+			svcLog("[daily] AI云原生实践待结算: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": msg, "detail": res})
+		} else {
+			msg, _ := res["msg"].(string)
+			if msg == "" {
+				msg = "未完成"
+			}
+			svcLog("[daily] AI云原生实践未完成: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生实践", "ok": false, "msg": msg, "detail": res})
+		}
+	}
+
 	svcLog("[daily] 结束，总耗时 %s", time.Since(dStart).Round(time.Second))
 	return summarizeSteps("日常", steps)
 }
@@ -4226,7 +4418,7 @@ func (s *Server) runWeekly() map[string]any {
 	// 2026-11-23 新清单里已经没有「每周实践一个实验」，
 	// 该任务不在新站的 tag 列表里。保留执行逻辑以便旧平台恢复/兼容，
 	// 但状态查询改走新站：查不到该任务时按「不需要执行」处理。
-	svcLog("[weekly] 步骤1/6 云实验：查询完成状态…")
+	svcLog("[weekly] 步骤1/8 云实验：查询完成状态…")
 	if st := loadGrowState(); st.OK {
 		if _, exists := st.Tasks["weekly_lab_practice"]; !exists {
 			svcLog("[weekly] 新清单无「实践一个实验」，跳过")
@@ -4283,7 +4475,7 @@ issueStep:
 	// 页面加载时会自己换新 access_token，主动重登反而会触发网易易盾
 	// 「拖白球避障」验证码（很难自动过），拖慢甚至搞挂整个周常。
 	// 只有真正提交失败时才重登一次。
-	svcLog("[weekly] 步骤2/6 提Issue：查询完成状态…")
+	svcLog("[weekly] 步骤2/8 提Issue：查询完成状态…")
 	if st := loadGrowState(); st.OK && st.growDone(huawei.TagIssuePracticeRepo) {
 		svcLog("[weekly] 提Issue 本周已完成，跳过")
 		steps = append(steps, map[string]any{"name": "提Issue", "ok": true, "msg": "本周已完成，跳过"})
@@ -4324,7 +4516,7 @@ issueStep:
 	// 每次挑组织下第一个**还没 star 过**的仓库 —— 这样每周跑都会选到
 	// 一个新的，不会重复 star 同一个。判据只能靠打开仓库页读按钮文字
 	// （Star / Starred），接口侧拿不到已 star 状态，原因见 task.StarRepo 注释。
-	svcLog("[weekly] 步骤3/6 Star仓库：查询完成状态…")
+	svcLog("[weekly] 步骤3/8 Star仓库：查询完成状态…")
 	if st := loadGrowState(); st.OK && st.growDone(huawei.TagStarPracticeRepo) {
 		svcLog("[weekly] Star仓库本周已完成，跳过")
 		steps = append(steps, map[string]any{"name": "Star仓库", "ok": true, "msg": "本周已完成，跳过"})
@@ -4344,7 +4536,7 @@ issueStep:
 	// 2026-11-23 新增。Grape 是 GitHub 上的开源仓库，
 	// 任务判定看 GitHub Star 行为（与华为云账号绑定）。
 	// 已完成就跳过；没完成走 task.StarGrapeRepo。
-	svcLog("[weekly] 步骤4/6 Star Grape 开源仓（一次性）…")
+	svcLog("[weekly] 步骤4/8 Star Grape 开源仓（一次性）…")
 	if st := loadGrowState(); st.OK && st.growDone(huawei.TagGrapeOpenSource) {
 		svcLog("[weekly] Grape 已 Star，跳过")
 		steps = append(steps, map[string]any{"name": "Star Grape", "ok": true, "msg": "已完成，跳过"})
@@ -4356,6 +4548,11 @@ issueStep:
 		steps = append(steps, map[string]any{"name": "Star Grape", "ok": true, "msg": "已 Star " + fmt.Sprint(res["repo"]), "detail": res})
 	} else {
 		msg, _ := res["msg"].(string)
+		// 没绑 GitHub 时这一步只能人工（绑定 + 点 Star 都在 GitHub 侧）。
+		// 标 need_manual，避免周常把它算成失败而每周误报。
+		if needBind, _ := res["need_bind"].(bool); needBind {
+			res["need_manual"] = true
+		}
 		svcLog("[weekly] Star Grape 未完成: %s", msg)
 		steps = append(steps, map[string]any{"name": "Star Grape", "ok": false, "msg": msg, "detail": res})
 	}
@@ -4365,7 +4562,7 @@ issueStep:
 	// 2026-11-23 新清单里没有「参加开发者活动」「开发者赛事」，
 	// 这两项改为「仅当新站任务列表确实存在时才执行」。
 	// 不再用失效的旧接口查状态（weeklyMissionDone 永远返回 false）。
-	svcLog("[weekly] 步骤5/7 开发者活动…")
+	svcLog("[weekly] 步骤5/8 开发者活动…")
 	if st := loadGrowState(); st.OK && !hasGrowTaskLike(st, nil, "event", "活动") {
 		svcLog("[weekly] 新清单无开发者活动，跳过")
 		steps = append(steps, map[string]any{"name": "开发者活动", "ok": true, "msg": "新任务清单中已无此项，跳过"})
@@ -4397,7 +4594,7 @@ issueStep:
 	//   - 报名表职业必须选「其他」，选「企业员工」会让 readonly 的
 	//     「公司」字段变必填，而该字段值来自账号资料，空值填不进去
 	//   - 作品必须是 zip，每天最多上传 1 次
-	svcLog("[weekly] 步骤6/7 开发者赛事…")
+	svcLog("[weekly] 步骤6/8 开发者赛事…")
 	if st := loadGrowState(); st.OK && !hasGrowTaskLike(st, []string{huawei.TagICTInnovation}, "contest", "赛事", "大赛") {
 		svcLog("[weekly] 新清单无开发者赛事，跳过")
 		steps = append(steps, map[string]any{"name": "开发者赛事", "ok": true, "msg": "新任务清单中已无此项，跳过"})
@@ -4422,7 +4619,7 @@ issueStep:
 	// 2026-11-23 新增/改名：要求「打开案例详情页 → 云端实践 → 作业中心
 	// 完成项目创建和 git 仓代码拉取，最终成功编译打包」，且每周需不同案例。
 	// 这条比旧的「云端实践」更重，必须先查新站状态再跑。
-	svcLog("[weekly] 步骤6/7 鸿蒙每周实践案例…")
+	svcLog("[weekly] 步骤7/8 鸿蒙每周实践案例…")
 	if st := loadGrowState(); st.OK && st.growDone(huawei.TagHMWeeklyCase) {
 		svcLog("[weekly] 鸿蒙每周实践本周已完成，跳过")
 		steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": true, "msg": "本周已完成，跳过"})
@@ -4442,7 +4639,7 @@ issueStep:
 	//
 	// 需要 ICT 平台报名 + 绑定华为云 + 实名 + 开通码道，多步人工表单。
 	// 这里只做只读探测，把当前状态如实写进步骤；不提交任何表单。
-	svcLog("[weekly] 步骤7/7 ICT 大赛创新赛…")
+	svcLog("[weekly] 步骤8/9 ICT 大赛创新赛…")
 	if st := loadGrowState(); st.OK && st.growDone(huawei.TagICTInnovation) {
 		svcLog("[weekly] ICT 创新赛已报名，跳过")
 		steps = append(steps, map[string]any{"name": "ICT创新赛", "ok": true, "msg": "已完成，跳过"})
@@ -4453,12 +4650,71 @@ issueStep:
 		steps = append(steps, map[string]any{"name": "ICT创新赛", "ok": true, "msg": "已处理", "detail": res})
 	} else {
 		msg, _ := res["msg"].(string)
-		svcLog("[weekly] ICT 创新赛未完成: %s", msg)
+		// ICT 创新赛的第 2/3 步（实名认证、授权领取）只能人工完成，
+		// 自动化到此为止。带上 need_manual，让 summarizeSteps 归入
+		// 「待人工」而不是「失败」，否则周常每周固定误报 task_fail。
+		res["need_manual"] = true
+		svcLog("[weekly] ICT 创新赛未完成（需人工）: %s", msg)
 		steps = append(steps, map[string]any{"name": "ICT创新赛", "ok": false, "msg": msg, "detail": res})
+	}
+
+	// 8. AI 云原生开发实践中心：给 PracticeHub 提 Issue（WEEKLY +60）
+	//
+	// 2026-11-27 新增。和上面的「每周给Agent开发实践中心代码仓提 Issue」
+	// 是两件不同的事：这一条要求在 Lingxi-HandsOn/PracticeHub 提 Issue，
+	// 且必须先在 aidevbp 完成 GitCode OAuth 绑定才会计分。
+	// 未绑定时如实标 need_manual，不算失败（否则周常每周误报 task_fail）。
+	svcLog("[weekly] 步骤9/9 AI云原生提Issue…")
+	if st := loadGrowState(); st.OK && st.growDone(huawei.TagAINativeWeeklyIssue) {
+		svcLog("[weekly] AI云原生提Issue 本周已完成，跳过")
+		steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": true, "msg": "本周已完成，跳过"})
+	} else if sess, serr := huawei.NewForAccount(filepath.Join(config.Root(), "accounts", config.AccountID(), "state")); serr != nil {
+		steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": serr.Error()})
+	} else {
+		title, body := aiNativeIssueTemplate()
+		if res, err := task.RunAINativeWeeklyIssue(sess, title, body); err != nil {
+			svcLog("[weekly] AI云原生提Issue失败: %v", err)
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": err.Error()})
+		} else if done, _ := res["completed"].(bool); done || res["already"] == true {
+			svcLog("[weekly] AI云原生提Issue完成")
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": true, "msg": "+60", "detail": res})
+		} else if need, _ := res["need_manual"].(bool); need {
+			msg, _ := res["msg"].(string)
+			svcLog("[weekly] AI云原生提Issue需人工: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": msg, "detail": res})
+		} else if pending, _ := res["pending_check"].(bool); pending {
+			msg, _ := res["msg"].(string)
+			svcLog("[weekly] AI云原生提Issue待结算: %s", msg)
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": msg, "detail": res})
+		} else {
+			msg, _ := res["msg"].(string)
+			if msg == "" {
+				msg = "未完成"
+			}
+			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": false, "msg": msg, "detail": res})
+		}
 	}
 
 	svcLog("[weekly] 结束，总耗时 %s", time.Since(wStart).Round(time.Second))
 	return summarizeSteps("周常", steps)
+}
+
+// aiNativeIssueTemplate 读 AI 云原生实践中心的 Issue 模板。
+//
+// 与成长中心的 issue_feature.md 分开：那条是给 Agent 开发实践中心仓库的
+// 功能建议，这里是给 PracticeHub 的内容，混用会往错误的仓库发不相关的内容。
+func aiNativeIssueTemplate() (string, string) {
+	const fallbackTitle = "建议为实践列表增加按难度与场景的组合筛选"
+	fallbackBody := "## 背景\n\n实践广场目前只能单选筛选，想找「中级难度 + 码道基础 + GitCode」这类组合需要多次切换。\n\n## 期望功能\n\n支持多条件组合筛选，并在从详情页返回列表时保留筛选状态。\n\n## 补充说明\n\n可以先把筛选条件写进 URL query，刷新和分享链接都能复现同一份列表。"
+	raw, err := os.ReadFile(filepath.Join(config.DataDir(), "issue_practicehub.md"))
+	if err != nil {
+		return fallbackTitle, fallbackBody
+	}
+	title, body := parseBlogMarkdown(string(raw))
+	if title == "" {
+		return fallbackTitle, fallbackBody
+	}
+	return title, body
 }
 
 // weeklyMissionDone 判断标题含 kw 的任务是否已完成。
@@ -4480,22 +4736,52 @@ func (s *Server) weeklyMissionDone(kw string) bool {
 }
 
 // summarizeSteps 把多步执行结果汇总成一句话 + 明细。
+//
+// 「待人工」与「失败」必须分开统计：
+// 新清单里 ICT 创新赛要实名认证、Grape Star 要绑 GitHub，这类步骤
+// 自动化只能如实回报卡点，永远不可能返回 ok=true。若把它们算失败，
+// 周常会每周固定报「失败」并推 task_fail —— 用户看到的是红叉，
+// 但实际该做的自动化步骤全做完了，属于误报。
 func summarizeSteps(label string, steps []map[string]any) map[string]any {
-	okN, failN := 0, 0
+	okN, failN, manualN := 0, 0, 0
 	for _, st := range steps {
 		if b, _ := st["ok"].(bool); b {
 			okN++
-		} else {
-			failN++
+			continue
+		}
+		if m, _ := st["manual"].(bool); m || needsManual(st) {
+			manualN++
+			continue
+		}
+		failN++
+	}
+	msg := fmt.Sprintf("%s：成功 %d", label, okN)
+	if manualN > 0 {
+		msg += fmt.Sprintf("，待人工 %d", manualN)
+	}
+	if failN > 0 {
+		msg += fmt.Sprintf("，失败 %d", failN)
+	}
+	return map[string]any{
+		"ok":     failN == 0,
+		"label":  label,
+		"msg":    msg,
+		"manual": manualN > 0,
+		"steps":  steps,
+	}
+}
+
+// needsManual 判断某步是否属于「必须人去页面上做」的卡点。
+//
+// 判据用步骤自带的 detail 里由 task 层显式给出的 need_manual，
+// 不做关键词猜测 —— 之前用字符串匹配标题/文案，误伤过正常失败。
+func needsManual(st map[string]any) bool {
+	if d, ok := st["detail"].(map[string]any); ok {
+		if v, ok := d["need_manual"].(bool); ok && v {
+			return true
 		}
 	}
-	msg := fmt.Sprintf("%s：成功 %d，失败 %d", label, okN, failN)
-	return map[string]any{
-		"ok":    failN == 0,
-		"label": label,
-		"msg":   msg,
-		"steps": steps,
-	}
+	return false
 }
 
 // handleGitCodeCreds 设置账号的 GitCode 账密。
