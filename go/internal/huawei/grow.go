@@ -330,8 +330,37 @@ func (s *GrowSession) UserInfoAt(base string) (*GrowUser, error) {
 }
 
 // Tasks 拉取当前用户的任务列表（含完成状态）。
+//
+// 2026-11-24 实测：/user/tasks 返回 12 条，但网页「任务清单」只显示 9 条
+// —— 网页按公共清单（/servlet/tasks，biz_type=opc）过滤后渲染。
+// 多出的 3 条（innovation_contest_signup / ai_native_daily_case /
+// ai_native_weekly_issue）不在网页清单里，可能是内部/预留任务。
+// 为与网页一致（用户对数就是 9），这里拉回后按公共清单过滤，
+// 但**保留**有独立执行入口的任务（ICT 创新赛在面板有自己的按钮和
+// 探测链路，滤掉会让人以为这个任务不存在）；公共清单拉不到时原样返回
+// （宁可多显示，不能全空）。
 func (s *GrowSession) Tasks() ([]GrowTask, error) {
-	return s.TasksAt(GrowAPIBase)
+	tasks, err := s.TasksAt(GrowAPIBase)
+	if err != nil {
+		return nil, err
+	}
+	pub, perr := s.publicTasks()
+	if perr != nil || len(pub) == 0 {
+		return tasks, nil
+	}
+	allow := make(map[string]bool, len(pub)+1)
+	for _, t := range pub {
+		allow[t.TaskTag] = true
+	}
+	// 不在网页清单、但仍有独立入口的任务白名单。
+	allow[TagICTInnovation] = true
+	filtered := tasks[:0]
+	for _, t := range tasks {
+		if allow[t.TaskTag] {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
 }
 
 // TasksAt 同 Tasks，可指定 base（测试用）。
@@ -369,6 +398,26 @@ func (s *GrowSession) Points() (int, error) {
 		return 0, err
 	}
 	return u.TotalPoints, nil
+}
+
+// SignedToday 判断今日是否已签到。
+//
+// 不能用 /user/info 的 signed 字段：2026-11-23 实测该接口根本不返回
+// signed（keys 只有 id / domain_id / domain_name / total_points /
+// user_type / created_at / updated_at 等），Go 反序列化后永远是 false。
+// 平台自己给出的权威判据是任务清单里的 daily_login 任务是否已完成。
+func (s *GrowSession) SignedToday() (bool, error) {
+	tasks, err := s.Tasks()
+	if err != nil {
+		return false, err
+	}
+	for _, t := range tasks {
+		if t.TaskTag == TagDailyLogin {
+			return t.Finished(), nil
+		}
+	}
+	// 任务清单里没有签到项：退化为「不知道」，由调用方决定是否尝试签到。
+	return false, fmt.Errorf("任务清单中没有 %s 项", TagDailyLogin)
 }
 
 // publicTasks 拉公共任务清单（不需要登录）。仅用于做映射/排查。
@@ -431,15 +480,20 @@ const (
 	TagHMDailyCaseView   = "hm_daily_case_view"
 	TagHMWeeklyCase      = "hm_weekly_case_experience"
 	TagHMStarCaseRepo    = "hm_star_case_repo"
+	// 2026-11-27 新增：AI 云原生开发实践中心（aidevbp.developer.huaweicloud.com）
+	TagAINativeDailyCase  = "ai_native_daily_case"
+	TagAINativeWeeklyIssue = "ai_native_weekly_issue"
 )
 
 // GrowTags 便于按周期归类做批量预检。
 var GrowTags = map[string][]string{
 	"daily": {
 		TagDailyLogin, TagDevSpace, TagHMDailyCaseView, TagHMStarCaseRepo,
+		TagAINativeDailyCase,
 	},
 	"weekly": {
 		TagStarPracticeRepo, TagIssuePracticeRepo, TagHMWeeklyCase,
+		TagAINativeWeeklyIssue,
 	},
 	"monthly": {
 		TagPublishGallery,
@@ -469,6 +523,10 @@ func GrowTagTitle(tag string) string {
 		return "每周实践一次鸿蒙案例"
 	case TagHMStarCaseRepo:
 		return "Star一个鸿蒙案例代码仓"
+	case TagAINativeDailyCase:
+		return "体验AI云原生实践案例"
+	case TagAINativeWeeklyIssue:
+		return "给AI云原生开发实践中心提 Issue"
 	}
 	return tag
 }
